@@ -70,7 +70,7 @@ A 4-bit 30B model is 18.6 GB, so it cannot all be in 5 GB of RAM. But this is a 
 each layer has 128 "experts" and a token uses only 8 of them.
 
 - **In RAM:** attention, routers and output layer (0.8 GB), and the KV cache, which grows with the conversation up to
-  0.4 GB.
+  0.4 GB, or more with [several chats](#several-chats-at-once).
 - **On SSD:** the 6,144 experts (17.6 GB), read straight from the GGUF file when a token needs them.
 - **Expert cache:** the rest of the budget (up to 3.8 GB) keeps recently and frequently used experts. In short chats
   about 60–70% of lookups are served from it.
@@ -132,6 +132,53 @@ for chunk in client.chat.completions.create(model="local", stream=True,
     print(chunk.choices[0].delta.content or "", end="")
 ```
 
+### Tool calling
+
+Give the model functions that it may call, in the usual OpenAI format. It answers with `tool_calls`; your program
+runs them and sends the results back as messages with the role `tool`.
+
+```python
+import json
+tools = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather for a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+messages = [{"role": "user", "content": "What is the weather in Pune?"}]
+reply = client.chat.completions.create(model="local", messages=messages, tools=tools).choices[0].message
+messages.append(reply)
+for call in reply.tool_calls or []:
+    print(call.function.name, json.loads(call.function.arguments))       # get_weather {'city': 'Pune'}
+    messages.append({"role": "tool", "tool_call_id": call.id, "content": "31 degrees, sunny"})
+print(client.chat.completions.create(model="local", messages=messages, tools=tools).choices[0].message.content)
+```
+
+`tool_choice` (`auto`, `none`, `required` or one function), several calls in one answer and streaming work too. A
+streamed call arrives in one piece. Arguments are not checked against your schema, so check them before
+use. Coding assistants send long instructions: start the server with a larger `--ctx`, for example 16384, which needs
+more RAM for the conversation (see `--ctx` below).
+
+### Several chats at once
+
+The server keeps up to four conversations (`--sessions`) and answers up to four requests at the same time. Each
+conversation keeps its place, so switching between them does not read the old text again, and a beginning they share,
+such as the same instructions, is read only once.
+
+All of this stays within `--ram-gb`. One conversation can always use the full `--ctx`; together they get up to half
+of the RAM that experts otherwise use. When that is full, the conversation that was unused the longest is dropped from
+memory (it is read again if you return to it), and new requests wait until there is room. Set `max_tokens` to
+let more requests run together, because room for the longest possible answer is set aside.
+
+Requests share the speed; they do not add to it much, because different texts need different experts from the SSD.
+4-bit 30B file, `--ram-gb 5`, 60-token answers including reading the short prompts, two runs each:
+
+| Requests at once | All together | Each while writing |
+|---|---|---|
+| 1 | 14–18 tokens/s | 19–21 tokens/s |
+| 2 | 16–18 tokens/s | 9–12 tokens/s |
+| 4 | about 14 tokens/s | about 4 tokens/s |
+
+Without `--fast`, three requests at once got exactly the answers they get alone (short prompts, temperature 0). Long
+prompts are read in smaller parts while others write, so rounding may differ slightly there.
+
 | Endpoint | |
 |---|---|
 | `GET /` | Chat page; needs no key itself |
@@ -142,7 +189,8 @@ for chunk in client.chat.completions.create(model="local", stream=True,
 | `GET /health` | Liveness; never needs a key |
 
 Supported parameters: `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `presence_penalty`,
-`frequency_penalty`, `stream`. Not supported: tool calls, images, `n` above 1.
+`frequency_penalty`, `stream`, `tools`, `tool_choice`, `parallel_tool_calls`. Not supported: images, `n` above 1,
+`response_format`.
 
 ### Options
 
@@ -150,6 +198,7 @@ Supported parameters: `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `st
 |---|---|---|
 | `--ram-gb` | 5 | Limit for the whole process, in 10^9 bytes |
 | `--ctx` | 4096 | Context length. Every 1,000 tokens cost about 0.1 GB |
+| `--sessions` | 4 | Conversations kept in RAM and requests answered at once, 1 to 16 |
 | `--addr` | 127.0.0.1:8080 | Use `0.0.0.0:8080` to accept other machines |
 | `--api-key` | none | Require `Authorization: Bearer <key>`; also read from `LLMFI_API_KEY` |
 | `--fast` | off | Write faster but less exactly, see [fast mode](#fast-mode) |
@@ -157,7 +206,8 @@ Supported parameters: `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `st
 | `--no-gpu` | off | Read prompts on the CPU too |
 
 Set an API key before listening on anything but 127.0.0.1. The server speaks plain HTTP, so put a TLS proxy in
-front of it on an untrusted network. Requests are answered one at a time; up to 32 wait in a queue.
+front of it on an untrusted network. Up to 32 more requests
+wait in a queue.
 
 ## Supported models
 
@@ -173,9 +223,10 @@ The dot-product kernels are hand-optimized for ARM, except Q5_K and Q8_0. x86 us
 cargo test --release                          # needs no model
 python3 scripts/test_api.py  models/x.gguf    # API behaviour and peak memory
 python3 scripts/compare.py   models/x.gguf    # against llama.cpp (needs llama-server)
+python3 scripts/parallel.py  models/x.gguf    # speed with several requests at once
 ```
 
-For both formats, token ids match llama.cpp on all seven test prompts. So does the most likely next token, except for one prompt on
+For both formats, token ids match llama.cpp on all seven test prompts and, for chats with and without tools, on three more. So does the most likely next token, except for one prompt on
 the 4-bit 30B model where two candidates are practically tied and rounding decides. With activations kept in floating point on both sides, log-probabilities agree within 0.07
 (`scripts/spread.py`, 0.6B model). In normal use, 8-bit rounding shifts them by up to about 0.9, similar to the spread between
 llama.cpp's own backends.

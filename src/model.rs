@@ -27,6 +27,8 @@ const RUNTIME_RESERVE: usize = 160 << 20;
 pub struct Options {
     pub ram_bytes: usize,
     pub ctx: usize,
+    /// Conversations kept at the same time, each with its own KV cache.
+    pub sessions: usize,
     pub threads: usize,
     pub io_threads: usize,
     pub half_life: f32,
@@ -93,11 +95,34 @@ struct ExpertFormat {
 pub struct MemoryPlan {
     pub limit: usize,
     pub weights: usize,
+    /// Most RAM that the KV caches of all sessions take up together.
     pub kv_cache: usize,
     pub scratch: usize,
     pub reserve: usize,
     pub expert_cache: usize,
     pub experts_on_disk: usize,
+}
+
+/// Keys and values of one session.
+struct Kv {
+    /// Half precision: [layer][kv_head][position][head_dim]
+    mem: [AlignedBuf; 2],
+    /// Bytes that have ever been written.
+    used: usize,
+}
+
+impl Kv {
+    fn new(half: usize) -> Result<Self> {
+        Ok(Self { mem: [AlignedBuf::new(half)?, AlignedBuf::new(half)?], used: 0 })
+    }
+}
+
+/// Consecutive tokens of one session, to be processed along with those of others.
+#[derive(Clone, Copy)]
+struct Span {
+    session: usize,
+    pos: usize,
+    n: usize,
 }
 
 pub struct Model {
@@ -112,8 +137,8 @@ pub struct Model {
     formats: Vec<ExpertFormat>,
     out_norm: Vec<f32>,
     head: Mat,
-    /// Half-precision keys and values: [layer][kv_head][position][head_dim]
-    kv: [AlignedBuf; 2],
+    kv: Vec<Kv>,
+    kv_limit: usize,
     kv_f32: [Vec<f32>; 2],
     rope_freq: Vec<f32>,
     moe_out: AlignedBuf,
@@ -124,8 +149,6 @@ pub struct Model {
     pub skipped: u64,
     /// RAM that is free even with the expert cache at its largest.
     spare: usize,
-    /// Bytes of the KV cache that have ever been written.
-    kv_used: usize,
     qbuf: Vec<Q8K>,
     pub cache: ExpertCache,
     pool: Pool,
@@ -199,6 +222,9 @@ impl Model {
         );
         // The KV cache only takes up RAM as a conversation grows; until then experts use its share.
         let cap = opt.ram_bytes - fixed + 2 * kv_half;
+        // One session can always fill its context. More may use up to half of the experts' share.
+        let sessions = opt.sessions.clamp(1, batch);
+        let kv_limit = (cap / 2).max(2 * kv_half).min(sessions * 2 * kv_half);
 
         let vec = |name: String, len: usize| -> Result<Vec<f32>> {
             let t = g.tensor(&name)?;
@@ -285,7 +311,8 @@ impl Model {
             formats,
             out_norm,
             head,
-            kv: [AlignedBuf::new(kv_half)?, AlignedBuf::new(kv_half)?],
+            kv: (0..sessions).map(|_| Kv::new(kv_half)).collect::<Result<_>>()?,
+            kv_limit,
             kv_f32: [vec![0.0; s.ctx * kv_dim], vec![0.0; s.ctx * kv_dim]],
             rope_freq,
             moe_out: AlignedBuf::new(batch * s.experts_used * dim * 4)?,
@@ -294,14 +321,13 @@ impl Model {
             skip_below: opt.skip_below,
             skipped: 0,
             spare,
-            kv_used: 0,
             qbuf: vec![],
             cache,
             pool: Pool::new(opt.threads),
             plan: MemoryPlan {
                 limit: opt.ram_bytes,
                 weights,
-                kv_cache: 2 * kv_half,
+                kv_cache: kv_limit,
                 scratch,
                 reserve,
                 expert_cache,
@@ -321,6 +347,50 @@ impl Model {
     pub fn ctx(&self) -> usize {
         self.s.ctx
     }
+    pub fn sessions(&self) -> usize {
+        self.kv.len()
+    }
+    /// Most RAM that all sessions together may use, see [`kv_bytes`](Self::kv_bytes).
+    pub fn kv_limit(&self) -> usize {
+        self.kv_limit
+    }
+    /// RAM that the KV cache of a session takes up with this many tokens.
+    pub fn kv_bytes(&self, tokens: usize) -> usize {
+        // One page extra per strip for alignment.
+        let strip = (tokens * self.s.head_dim * 2).next_multiple_of(PAGE) + PAGE;
+        let full = 2 * self.kv[0].mem[0].len();
+        if tokens == 0 { 0 } else { (2 * self.layers.len() * self.s.kv_heads * strip).min(full) }
+    }
+    /// RAM in use by a session. It only shrinks through [`forget`](Self::forget).
+    pub fn kv_used(&self, session: usize) -> usize {
+        self.kv[session].used
+    }
+    /// Give the memory of a session back.
+    pub fn forget(&mut self, session: usize) -> Result<()> {
+        if self.kv[session].used > 0 {
+            let new = Kv::new(self.kv[session].mem[0].len())?;
+            #[cfg(target_os = "macos")]
+            if let Some(g) = &mut self.gpu {
+                g.replace_kv(session, &new)?;
+            }
+            self.kv[session] = new;
+        }
+        Ok(())
+    }
+    /// Copy the first `tokens` positions of one session to another.
+    pub fn copy(&mut self, from: usize, to: usize, tokens: usize) {
+        let Shape { kv_heads, head_dim: hd, ctx, .. } = self.s;
+        assert!(from != to && tokens <= ctx);
+        self.kv[to].used = self.kv[to].used.max(self.kv_bytes(tokens));
+        for half in 0..2 {
+            let [a, b] = self.kv.get_disjoint_mut([from, to]).expect("two sessions");
+            let (a, b) = (&*halves(&mut a.mem[half]), Out::new(halves(&mut b.mem[half])));
+            self.pool.run(self.layers.len() * kv_heads, |strip| {
+                let at = strip * ctx * hd;
+                unsafe { b.range(at, tokens * hd) }.copy_from_slice(&a[at..][..tokens * hd]);
+            });
+        }
+    }
     pub fn threads(&self) -> usize {
         self.pool.threads()
     }
@@ -332,6 +402,14 @@ impl Model {
         }
         self.cpu_batch
     }
+    /// Prompt tokens to process at once, given how much RAM other sessions take up.
+    pub fn good_batch(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            return self.gpu_batch(g);
+        }
+        self.cpu_batch
+    }
     pub fn uses_gpu(&self) -> bool {
         #[cfg(target_os = "macos")]
         return self.gpu.is_some();
@@ -339,18 +417,12 @@ impl Model {
         false
     }
 
-    /// Run `tokens` at position `pos` (at most [`max_batch`](Self::max_batch)). Returns logits of the last one if asked.
-    pub fn forward(&mut self, tokens: &[u32], pos: usize, want_logits: bool) -> Result<Vec<f32>> {
+    /// Run `tokens` of a session's prompt at position `pos` (at most [`max_batch`](Self::max_batch)).
+    /// Returns logits of the last one if asked.
+    pub fn forward(&mut self, session: usize, tokens: &[u32], pos: usize, want_logits: bool) -> Result<Vec<f32>> {
         let (n, d) = (tokens.len(), self.s.dim);
-        ensure!(n > 0 && n <= self.max_batch() && pos + n <= self.s.ctx, "token batch does not fit the context");
-        let mut x = self.embed(tokens)?;
-        // Pages are never given back, so this only grows. One page extra per strip for alignment.
-        let strip = ((pos + n) * self.s.head_dim * 2).next_multiple_of(PAGE) + PAGE;
-        let kv = 2 * self.layers.len() * self.s.kv_heads * strip;
-        self.kv_used = self.kv_used.max(kv.min(2 * self.kv[0].len()));
-        self.borrow(0)?;
-        self.cache.tick(n);
-        self.run_layers(&mut x, n, pos)?;
+        ensure!(n > 0 && n <= self.max_batch(), "bad token batch");
+        let x = self.run(tokens, &[Span { session, pos, n }], false)?;
         if !want_logits {
             return Ok(vec![]);
         }
@@ -358,17 +430,43 @@ impl Model {
         Ok(matmul(&mut self.pool, &mut self.qbuf, &self.head, &last))
     }
 
+    /// Write: run one token `(session, token, position)` for each of several sessions together, so that an
+    /// expert they share is loaded once. Returns their logits one after another.
+    pub fn forward_each(&mut self, rows: &[(usize, u32, usize)]) -> Result<Vec<f32>> {
+        ensure!(!rows.is_empty() && rows.len() <= self.kv.len(), "bad token batch");
+        let tokens: Vec<u32> = rows.iter().map(|r| r.1).collect();
+        let spans: Vec<Span> = rows.iter().map(|&(session, _, pos)| Span { session, pos, n: 1 }).collect();
+        let x = self.run(&tokens, &spans, true)?;
+        let h = normed(&mut self.pool, &x, &self.out_norm, self.s.eps);
+        Ok(matmul(&mut self.pool, &mut self.qbuf, &self.head, &h))
+    }
+
+    /// The state after the last layer, one row per token.
+    fn run(&mut self, tokens: &[u32], spans: &[Span], writing: bool) -> Result<Vec<f32>> {
+        for s in spans {
+            ensure!(s.pos + s.n <= self.s.ctx, "tokens do not fit the context");
+            self.kv[s.session].used = self.kv[s.session].used.max(self.kv_bytes(s.pos + s.n));
+        }
+        let mut x = self.embed(tokens)?;
+        self.borrow(0)?;
+        self.cache.tick(tokens.len());
+        self.run_layers(&mut x, spans, writing)?;
+        Ok(x)
+    }
+
     /// Shrink the expert cache to make room for the KV cache and `extra` bytes.
     fn borrow(&mut self, extra: usize) -> Result<()> {
-        self.cache.lend((self.kv_used + extra).saturating_sub(self.spare))
+        let kv: usize = self.kv.iter().map(|k| k.used).sum();
+        self.cache.lend((kv + extra).saturating_sub(self.spare))
     }
 
     /// Updates `x` (one row per token) and the KV cache.
-    fn run_layers(&mut self, x: &mut [f32], n: usize, pos: usize) -> Result<()> {
+    fn run_layers(&mut self, x: &mut [f32], spans: &[Span], writing: bool) -> Result<()> {
+        let n = x.len() / self.s.dim;
         #[cfg(target_os = "macos")]
-        if n >= gpu::MIN_TOKENS {
+        if let ([span], true) = (spans, n >= gpu::MIN_TOKENS) {
             if let Some(g) = self.gpu.take() {
-                let r = self.layers_on_gpu(&g, x, n, pos);
+                let r = self.layers_on_gpu(&g, x, *span);
                 self.gpu = Some(g);
                 return r;
             }
@@ -376,7 +474,7 @@ impl Model {
         let d = self.s.dim;
         for l in 0..self.layers.len() {
             let h = normed(&mut self.pool, x, &self.layers[l].attn_norm, self.s.eps);
-            let a = self.attention(l, &h, n, pos);
+            let a = self.attention(l, &h, spans);
             add(&mut self.pool, x, &a, d);
             let h = normed(&mut self.pool, x, &self.layers[l].ffn_norm, self.s.eps);
             match &self.layers[l].ffn {
@@ -390,7 +488,7 @@ impl Model {
                     add(&mut self.pool, x, &f, d);
                 }
                 Ffn::Moe { .. } => {
-                    let r = self.moe(l, &h, x, n);
+                    let r = self.moe(l, &h, x, writing);
                     if r.is_err() {
                         self.cache.settle();
                         self.ahead.clear();
@@ -414,122 +512,89 @@ impl Model {
         Ok(x)
     }
 
-    fn attention(&mut self, l: usize, h: &[f32], n: usize, pos: usize) -> Vec<f32> {
-        let Shape { heads, kv_heads, head_dim: hd, ctx, .. } = self.s;
+    fn attention(&mut self, l: usize, h: &[f32], spans: &[Span]) -> Vec<f32> {
+        let Shape { heads, kv_heads, head_dim: hd, .. } = self.s;
         let layer = &self.layers[l];
         let pool = &mut self.pool;
         let mut q = matmul(pool, &mut self.qbuf, &layer.q, h);
         let mut k = matmul(pool, &mut self.qbuf, &layer.k, h);
         let v = matmul(pool, &mut self.qbuf, &layer.v, h);
-        position(pool, self.s, layer, &self.rope_freq, &mut q, &mut k, pos);
-        store_kv(pool, self.s, l, &mut self.kv, &k, &v, pos);
-
-        // Expand this layer's history once for all heads.
-        let end = pos + n;
-        let base = l * kv_heads * ctx * hd;
-        let [ks, vs] = &mut self.kv;
-        let (ks, vs) = (halves(ks), halves(vs));
-        let [kf, vf] = &mut self.kv_f32;
-        let (kfo, vfo) = (Out::new(&mut *kf), Out::new(&mut *vf));
-        const SPAN: usize = 256;
-        let spans = end.div_ceil(SPAN);
-        pool.run(kv_heads * spans, |t| {
-            let (j, from) = (t / spans, t % spans * SPAN);
-            let at = (j * ctx + from) * hd;
-            let len = (from + SPAN).min(end) * hd - from * hd;
-            for (store, wide) in [(&*ks, &kfo), (&*vs, &vfo)] {
-                store[base + at..][..len].convert_to_f32_slice(unsafe { wide.range(at, len) });
-            }
-        });
-        let (kf, vf) = (&*kf, &*vf);
-
-        let mut out = vec![0.0; n * heads * hd];
-        let o = Out::new(&mut out);
-        let share = heads / kv_heads;
-        let scale = 1.0 / (hd as f32).sqrt();
-        // Work in tiles of tokens x positions, so that keys and values are read from the L1 cache
-        // instead of streaming the whole history from main memory for every token.
-        const TOKENS: usize = 32;
-        const TILE: usize = 32;
-        let chunks = n.div_ceil(TOKENS);
-        pool.run(chunks * heads, |t| {
-            let (first, j) = (t / heads * TOKENS, t % heads);
-            let m = TOKENS.min(n - first);
-            let at = j / share * ctx * hd;
-            let (keys, values) = (&kf[at..at + end * hd], &vf[at..at + end * hd]);
-            // Token `i` of this chunk sees positions 0..seen(i).
-            let seen = |i: usize| pos + first + i + 1;
-            let mut w = vec![0.0; m * end];
-            for from in (0..end).step_by(TILE) {
-                for i in 0..m {
-                    let q = &q[((first + i) * heads + j) * hd..][..hd];
-                    for p in from..(from + TILE).min(seen(i)) {
-                        w[i * end + p] = dot(q, &keys[p * hd..][..hd]) * scale;
-                    }
-                }
-            }
-            (0..m).for_each(|i| softmax(&mut w[i * end..][..seen(i)]));
-            for from in (0..end).step_by(TILE) {
-                for i in 0..m {
-                    let to = (from + TILE).min(seen(i));
-                    if from < to {
-                        let out = unsafe { o.range(((first + i) * heads + j) * hd, hd) };
-                        weighted_sum(out, &w[i * end + from..i * end + to], &values[from * hd..to * hd]);
-                    }
-                }
-            }
-        });
+        let mut out = vec![0.0; q.len()];
+        let (mut q, mut k, mut v, mut o) = (&mut q[..], &mut k[..], &v[..], &mut out[..]);
+        for span in spans {
+            let (qn, kn) = (span.n * heads * hd, span.n * kv_heads * hd);
+            let (q1, k1, v1, o1);
+            (q1, q) = q.split_at_mut(qn);
+            (k1, k) = k.split_at_mut(kn);
+            (v1, v) = v.split_at(kn);
+            (o1, o) = o.split_at_mut(qn);
+            position(pool, self.s, layer, &self.rope_freq, q1, k1, span.pos);
+            let kv = &mut self.kv[span.session].mem;
+            store_kv(pool, self.s, l, kv, k1, v1, span.pos);
+            attend(pool, self.s, l, kv, &mut self.kv_f32, q1, o1, *span);
+        }
         matmul(pool, &mut self.qbuf, &layer.o, &out)
     }
 
-    /// Experts that layer `l` will probably use, judged by the state before the previous layer's
+    /// Experts that layer `l` will probably use for the tokens in `x`, judged by the state before the previous layer's
     /// experts have run. The top 8 guesses contain about 87% of the 8 that the router then picks.
     fn predict(&mut self, l: usize, x: &[f32]) -> Vec<usize> {
         let Shape { experts, experts_used: used, eps, .. } = self.s;
+        let n = x.len() / self.s.dim;
         // Loading ahead must not crowd out what is cached.
-        if l == self.layers.len() || self.cache.window() < 4 * used {
+        if l == self.layers.len() || self.cache.window() < 4 * used * n {
             return vec![];
         }
         let Ffn::Moe { router } = &self.layers[l].ffn else { unreachable!() };
         let h = normed(&mut self.pool, x, &self.layers[l].ffn_norm, eps);
         let logits = matmul(&mut self.pool, &mut self.qbuf, router, &h);
-        let mut order: Vec<usize> = (0..experts).collect();
-        order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-        // Lower ranks are often wrong, and a wrong guess costs SSD time.
-        let mut w: Vec<f32> = order[..used].iter().map(|&e| logits[e]).collect();
-        softmax(&mut w);
-        let sure = (used * 5).div_ceil(8);
-        order[..sure].iter().zip(w).filter(|(_, w)| *w >= self.skip_below).map(|(e, _)| l * experts + e).collect()
+        let mut ahead = vec![];
+        for row in logits.chunks_exact(experts) {
+            let mut order: Vec<usize> = (0..experts).collect();
+            order.sort_unstable_by(|&a, &b| row[b].total_cmp(&row[a]));
+            let mut w: Vec<f32> = order[..used].iter().map(|&e| row[e]).collect();
+            softmax(&mut w);
+            // Lower ranks are often wrong, and a wrong guess costs SSD time.
+            for (e, w) in order[..(used * 5).div_ceil(8)].iter().zip(w) {
+                if w >= self.skip_below && !ahead.contains(&(l * experts + e)) {
+                    ahead.push(l * experts + e);
+                }
+            }
+        }
+        ahead
     }
 
     /// Drop experts that would have to be read from the SSD although they matter little for this token.
     /// What is cached depends on earlier requests, so answers can differ between runs.
     fn skip_light(&mut self, l: usize, uses: &mut [Vec<(usize, usize, f32)>]) {
-        let (d, experts) = (self.s.dim, self.s.experts);
-        let top = uses.iter().flatten().fold(0.0, |m: f32, u| m.max(u.2));
+        let Shape { dim: d, experts, experts_used: used, .. } = self.s;
+        let mut top = vec![0.0f32; self.kv.len()];
+        uses.iter().flatten().for_each(|&(t, _, w)| top[t] = top[t].max(w));
         for (e, u) in uses.iter_mut().enumerate() {
-            let Some(&(_, slot, w)) = u.first() else { continue };
-            if w < self.skip_below && w < top && !self.cache.has(l * experts + e) {
-                u.clear();
-                self.moe_out.as_f32_mut()[slot * d..(slot + 1) * d].fill(0.0);
+            let light = |&(t, _, w): &(usize, usize, f32)| w < self.skip_below && w < top[t];
+            if !u.is_empty() && u.iter().all(light) && !self.cache.has(l * experts + e) {
+                for (t, slot, _) in u.drain(..) {
+                    self.moe_out.as_f32_mut()[(t * used + slot) * d..][..d].fill(0.0);
+                }
                 self.skipped += 1;
             }
         }
     }
 
-    fn moe(&mut self, l: usize, h: &[f32], x: &mut [f32], n: usize) -> Result<()> {
+    fn moe(&mut self, l: usize, h: &[f32], x: &mut [f32], writing: bool) -> Result<()> {
         let Shape { dim: d, experts, experts_used: used, .. } = self.s;
+        let n = h.len() / d;
         let Ffn::Moe { router } = &self.layers[l].ffn else { unreachable!() };
         let logits = matmul(&mut self.pool, &mut self.qbuf, router, h);
 
         let mut uses = route(&logits, experts, used);
-        if n == 1 && self.skip_below > 0.0 {
+        if writing && self.skip_below > 0.0 {
             self.skip_light(l, &mut uses);
         }
         let wanted: Vec<(usize, usize)> =
             (0..experts).filter(|&e| !uses[e].is_empty()).map(|e| (l * experts + e, uses[e].len())).collect();
 
-        let next = if n == 1 { self.predict(l + 1, x) } else { vec![] };
+        let next = if writing || n == 1 { self.predict(l + 1, x) } else { vec![] };
         quantize_rows(&mut self.pool, &mut self.qbuf, h, d);
         let (fmt, qh) = (self.formats[l], &self.qbuf[..]);
         let results = Out::new(&mut self.moe_out.as_f32_mut()[..n * used * d]);
@@ -552,8 +617,8 @@ impl Model {
                     .iter()
                     .map(|&id| ([0, 1, 2].map(|k| self.cache.part(id, k)), &uses[id % experts][..]))
                     .collect();
-                if n == 1 {
-                    run_for_one_token(&mut self.pool, fmt, &experts, h, qh, &results);
+                if writing || n == 1 {
+                    run_for_few_tokens(&mut self.pool, fmt, &experts, h, qh, d, &results, used);
                     continue;
                 }
                 let tasks: Vec<_> = experts.iter().flat_map(|(p, u)| u.chunks(16).map(move |c| (*p, c))).collect();
@@ -607,6 +672,75 @@ fn position(pool: &mut Pool, s: Shape, layer: &Layer, freq: &[f32], q: &mut [f32
                 let r = unsafe { o.range((i * heads + j) * hd, hd) };
                 rms_norm(r, norm, s.eps);
                 rotate(r, &sin, &cos);
+            }
+        }
+    });
+}
+
+/// Attention of one session's new tokens to its whole history in `kv`. `wide` is working memory.
+#[allow(clippy::too_many_arguments)]
+fn attend(
+    pool: &mut Pool,
+    s: Shape,
+    l: usize,
+    kv: &mut [AlignedBuf; 2],
+    wide: &mut [Vec<f32>; 2],
+    q: &[f32],
+    out: &mut [f32],
+    Span { pos, n, .. }: Span,
+) {
+    let Shape { heads, kv_heads, head_dim: hd, ctx, .. } = s;
+    // Expand this layer's history once for all heads.
+    let end = pos + n;
+    let base = l * kv_heads * ctx * hd;
+    let [ks, vs] = kv;
+    let (ks, vs) = (halves(ks), halves(vs));
+    let [kf, vf] = wide;
+    let (kfo, vfo) = (Out::new(&mut *kf), Out::new(&mut *vf));
+    const SPAN: usize = 256;
+    let spans = end.div_ceil(SPAN);
+    pool.run(kv_heads * spans, |t| {
+        let (j, from) = (t / spans, t % spans * SPAN);
+        let at = (j * ctx + from) * hd;
+        let len = (from + SPAN).min(end) * hd - from * hd;
+        for (store, wide) in [(&*ks, &kfo), (&*vs, &vfo)] {
+            store[base + at..][..len].convert_to_f32_slice(unsafe { wide.range(at, len) });
+        }
+    });
+    let (kf, vf) = (&*kf, &*vf);
+
+    let o = Out::new(out);
+    let share = heads / kv_heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+    // Work in tiles of tokens x positions, so that keys and values are read from the L1 cache
+    // instead of streaming the whole history from main memory for every token.
+    const TOKENS: usize = 32;
+    const TILE: usize = 32;
+    let chunks = n.div_ceil(TOKENS);
+    pool.run(chunks * heads, |t| {
+        let (first, j) = (t / heads * TOKENS, t % heads);
+        let m = TOKENS.min(n - first);
+        let at = j / share * ctx * hd;
+        let (keys, values) = (&kf[at..at + end * hd], &vf[at..at + end * hd]);
+        // Token `i` of this chunk sees positions 0..seen(i).
+        let seen = |i: usize| pos + first + i + 1;
+        let mut w = vec![0.0; m * end];
+        for from in (0..end).step_by(TILE) {
+            for i in 0..m {
+                let q = &q[((first + i) * heads + j) * hd..][..hd];
+                for p in from..(from + TILE).min(seen(i)) {
+                    w[i * end + p] = dot(q, &keys[p * hd..][..hd]) * scale;
+                }
+            }
+        }
+        (0..m).for_each(|i| softmax(&mut w[i * end..][..seen(i)]));
+        for from in (0..end).step_by(TILE) {
+            for i in 0..m {
+                let to = (from + TILE).min(seen(i));
+                if from < to {
+                    let out = unsafe { o.range(((first + i) * heads + j) * hd, hd) };
+                    weighted_sum(out, &w[i * end + from..i * end + to], &values[from * hd..to * hd]);
+                }
             }
         }
     });
@@ -676,18 +810,22 @@ fn run_expert(
     }
 }
 
-/// Several experts applied to a single token, each split by rows so that all cores have work even
+/// Several experts applied to one or a few tokens, each split by rows so that all cores have work even
 /// when only one expert is ready.
-fn run_for_one_token(
+fn run_for_few_tokens(
     pool: &mut Pool,
     f: ExpertFormat,
     experts: &[([&[u8]; 3], &[(usize, usize, f32)])],
     h: &[f32],
     qh: &[Q8K],
+    d: usize,
     out: &Out<f32>,
+    used: usize,
 ) {
-    let (d, w) = (h.len(), f.hidden);
-    // One matrix row times the token's activations.
+    let (w, qb) = (f.hidden, d / 256);
+    // Tokens rarely share an expert, so each use is computed on its own.
+    let work: Vec<_> = experts.iter().flat_map(|(p, uses)| uses.iter().map(move |u| (*p, *u))).collect();
+    // One matrix row times a token's activations.
     let row = |kind: Kind, data: &[u8], r: usize, x: &[f32], q: &[Q8K]| {
         let n = kind.row_bytes(x.len());
         let mut y = [0.0];
@@ -695,11 +833,13 @@ fn run_for_one_token(
         y[0]
     };
     const WIDE: usize = 64;
-    let mut act = vec![0.0; experts.len() * w];
+    let mut act = vec![0.0; work.len() * w];
     let a = Out::new(&mut act);
     let parts = w.div_ceil(WIDE);
-    pool.run(experts.len() * parts, |t| {
-        let ([gate, up, _], _) = experts[t / parts];
+    pool.run(work.len() * parts, |t| {
+        let ([gate, up, _], (token, ..)) = work[t / parts];
+        let h = &h[token * d..][..d];
+        let qh = if d % 256 != 0 { &[] } else { &qh[token * qb..][..qb] };
         let from = t % parts * WIDE;
         let a = unsafe { a.range(t / parts * w + from, WIDE.min(w - from)) };
         let mut u = [0.0; WIDE];
@@ -710,17 +850,16 @@ fn run_for_one_token(
         swiglu(a, &u);
     });
     let blocks = if f.down == Kind::F32 { 0 } else { w / 256 };
-    let mut qa = vec![Q8K::ZERO; experts.len() * blocks];
+    let mut qa = vec![Q8K::ZERO; work.len() * blocks];
     if blocks > 0 {
         quantize_row(&act, &mut qa);
     }
     const ROWS: usize = 128;
     let parts = d.div_ceil(ROWS);
-    pool.run(experts.len() * parts, |t| {
+    pool.run(work.len() * parts, |t| {
         let (e, from) = (t / parts, t % parts * ROWS);
-        let ([_, _, down], uses) = experts[e];
-        let (_, slot, weight) = uses[0];
-        let y = unsafe { out.range(slot * d + from, ROWS.min(d - from)) };
+        let ([_, _, down], (token, slot, weight)) = work[e];
+        let y = unsafe { out.range((token * used + slot) * d + from, ROWS.min(d - from)) };
         for (i, y) in y.iter_mut().enumerate() {
             *y = weight * row(f.down, down, from + i, &act[e * w..][..w], &qa[e * blocks..][..blocks]);
         }
@@ -930,7 +1069,7 @@ mod tests {
     }
 
     fn load_with(path: &Path, threads: usize, gpu: bool) -> Model {
-        let opt = Options { ram_bytes: 400 << 20, ctx: 128, threads, io_threads: 3, half_life: 16.0, skip_below: 0.0, gpu };
+        let opt = Options { ram_bytes: 400 << 20, ctx: 128, sessions: 4, threads, io_threads: 3, half_life: 16.0, skip_below: 0.0, gpu };
         Model::load(Gguf::open(path).unwrap(), &opt).unwrap()
     }
 
@@ -943,7 +1082,7 @@ mod tests {
         let path = temp("tiny");
         tiny(&path);
         let tokens: Vec<u32> = (0..60).map(|i| (i * 13 + 5) % 64).collect();
-        let want = load(&path, 1).forward(&tokens, 0, true).unwrap();
+        let want = load(&path, 1).forward(0, &tokens, 0, true).unwrap();
         assert!(want.iter().all(|v| v.is_finite()));
 
         // Room for 8 of 48 experts is the minimum; with 20 there is also loading ahead.
@@ -953,12 +1092,51 @@ mod tests {
             m.cache.set_cap(cap);
             let mut got = vec![];
             for (i, t) in tokens.iter().enumerate() {
-                got = m.forward(&[*t], i, true).unwrap();
+                got = m.forward(0, &[*t], i, true).unwrap();
                 assert!(m.cache.used() <= cap);
                 assert_eq!(m.cache.pinned(), 0);
             }
             assert!(m.cache.stats.bytes_read > 48 * m.cache.largest() as u64, "should have evicted");
             for (a, b) in want.iter().zip(&got) {
+                assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn sessions_write_together_as_they_would_alone() {
+        let path = temp("sessions");
+        tiny(&path);
+        let token = |s: usize, i: usize| ((s * 7 + i * 13 + 5) % 64) as u32;
+        let start = [20, 3, 11];
+        let alone: Vec<Vec<f32>> = (0..3)
+            .map(|s| {
+                let text: Vec<u32> = (0..start[s] + 30).map(|i| token(s, i)).collect();
+                load(&path, 1).forward(0, &text, 0, true).unwrap()
+            })
+            .collect();
+        for room in [8, 60] {
+            let mut m = load(&path, 4);
+            m.cache.set_cap(m.cache.largest() * room);
+            // The second session starts over, to check that nothing of its past remains, and the third
+            // one gets its beginning from another.
+            m.forward(1, &[9; 40], 0, false).unwrap();
+            m.forget(1).unwrap();
+            assert_eq!(m.kv_used(1), 0);
+            let text = |s: usize| -> Vec<u32> { (0..start[s]).map(|i| token(s, i)).collect() };
+            m.forward(0, &text(0), 0, false).unwrap();
+            m.forward(1, &text(2), 0, false).unwrap();
+            m.copy(1, 2, 8);
+            m.forward(2, &text(2)[8..], 8, false).unwrap();
+            m.forward(1, &text(1), 0, false).unwrap();
+            let mut got = vec![];
+            for i in 0..30 {
+                let rows: Vec<_> = (0..3).map(|s| (s, token(s, start[s] + i), start[s] + i)).collect();
+                got = m.forward_each(&rows).unwrap();
+                assert_eq!(m.cache.pinned(), 0);
+            }
+            for (a, b) in alone.concat().iter().zip(&got) {
                 assert!((a - b).abs() < 1e-3, "{a} vs {b}");
             }
         }
@@ -974,11 +1152,11 @@ mod tests {
             let mut m = load(&path, 4);
             m.skip_below = skip_below;
             m.cache.set_cap(m.cache.largest() * 20);
-            let prompt = m.forward(&tokens[..30], 0, true).unwrap();
+            let prompt = m.forward(0, &tokens[..30], 0, true).unwrap();
             assert_eq!(m.skipped, 0, "prompts are read exactly");
             let mut last = vec![];
             for i in 30..60 {
-                last = m.forward(&tokens[i..=i], i, true).unwrap();
+                last = m.forward_each(&[(0, tokens[i], i)]).unwrap();
                 assert_eq!(m.cache.pinned(), 0);
             }
             assert!(last.iter().all(|v| v.is_finite()));
@@ -1008,7 +1186,7 @@ mod tests {
         let mut pos = 0;
         for n in [70, 33, 20, 1, 1] {
             let batch = &tokens[pos..pos + n];
-            let (a, b) = (cpu.forward(batch, pos, true).unwrap(), gpu.forward(batch, pos, true).unwrap());
+            let (a, b) = (cpu.forward(0, batch, pos, true).unwrap(), gpu.forward(0, batch, pos, true).unwrap());
             for (a, b) in a.iter().zip(&b) {
                 assert!((a - b).abs() < 0.02, "at {pos}: {a} vs {b}");
             }
@@ -1022,7 +1200,7 @@ mod tests {
     fn too_small_a_budget_is_refused() {
         let path = temp("small");
         tiny(&path);
-        let opt = Options { ram_bytes: 1 << 20, ctx: 128, threads: 1, io_threads: 1, half_life: 16.0, skip_below: 0.0, gpu: false };
+        let opt = Options { ram_bytes: 1 << 20, ctx: 128, sessions: 4, threads: 1, io_threads: 1, half_life: 16.0, skip_below: 0.0, gpu: false };
         assert!(Model::load(Gguf::open(&path).unwrap(), &opt).is_err());
         std::fs::remove_file(path).unwrap();
     }

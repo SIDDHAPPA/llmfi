@@ -15,12 +15,42 @@ pub struct Tokenizer {
     /// (left, right) -> (priority, merged id)
     merges: HashMap<(u32, u32), (u32, u32)>,
     pub stop_ids: Vec<u32>,
+    /// The model was trained on the tool call format that [`chat`](Self::chat) writes.
+    pub tools: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Message {
     pub role: String,
     pub content: String,
+    /// Name and JSON arguments of the functions that an assistant message calls.
+    pub calls: Vec<(String, String)>,
+}
+
+/// Builds a prompt from ordinary text, which is encoded in one go up to the next marker, and markers.
+struct Prompt<'a> {
+    tok: &'a Tokenizer,
+    text: String,
+    out: Vec<u32>,
+}
+
+impl Prompt<'_> {
+    fn text(&mut self, s: &str) -> &mut Self {
+        self.text.push_str(s);
+        self
+    }
+    fn mark(&mut self, s: &str) -> &mut Self {
+        self.flush();
+        self.tok.encode_with_special(s, &mut self.out);
+        self
+    }
+    fn flush(&mut self) {
+        self.tok.encode(&std::mem::take(&mut self.text), &mut self.out);
+    }
+    fn finish(&mut self) -> Vec<u32> {
+        self.flush();
+        std::mem::take(&mut self.out)
+    }
 }
 
 /// GPT-2's printable stand-ins for raw bytes.
@@ -88,7 +118,9 @@ impl Tokenizer {
                 }
             }
         }
-        Ok(Self { pieces, special, is_special, byte_id, merges, stop_ids })
+        let template = g.str("tokenizer.chat_template").unwrap_or_default();
+        let tools = template.contains("<tool_call>\\n{\\\"name\\\": <function-name>");
+        Ok(Self { tools, pieces, special, is_special, byte_id, merges, stop_ids })
     }
 
     pub fn vocab(&self) -> usize {
@@ -128,16 +160,50 @@ impl Tokenizer {
         }
     }
 
-    /// ChatML prompt. Message text cannot inject control tokens.
-    pub fn chat(&self, messages: &[Message]) -> Vec<u32> {
-        let mut out = vec![];
-        for m in messages {
-            self.encode_with_special("<|im_start|>", &mut out);
-            self.encode(&format!("{}\n{}", m.role, m.content), &mut out);
-            self.encode_with_special("<|im_end|>\n", &mut out);
+    /// ChatML prompt in the layout of Qwen3's own template. `tools` holds one JSON object each.
+    /// Text from messages and tools cannot inject control tokens.
+    pub fn chat(&self, messages: &[Message], tools: &[String]) -> Vec<u32> {
+        let mut p = Prompt { tok: self, text: String::new(), out: vec![] };
+        let mut rest = messages;
+        if !tools.is_empty() {
+            p.mark("<|im_start|>").text("system\n");
+            if let Some((first, others)) = messages.split_first().filter(|(m, _)| m.role == "system") {
+                p.text(&first.content).text("\n\n");
+                rest = others;
+            }
+            p.text("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+                    You are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+            tools.iter().for_each(|t| _ = p.text("\n").text(t));
+            p.text("\n</tools>\n\nFor each function call, return a json object with function name and arguments within ")
+                .mark("<tool_call>").mark("</tool_call>").text(" XML tags:\n").mark("<tool_call>")
+                .text("\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n").mark("</tool_call>")
+                .mark("<|im_end|>").text("\n");
         }
-        self.encode_with_special("<|im_start|>assistant\n", &mut out);
-        out
+        for (i, m) in rest.iter().enumerate() {
+            let tool = |m: Option<&Message>| m.is_some_and(|m| m.role == "tool");
+            if m.role == "tool" {
+                // Results that follow each other share one message.
+                if i == 0 || !tool(rest.get(i - 1)) {
+                    p.mark("<|im_start|>").text("user");
+                }
+                p.text("\n").mark("<tool_response>").text("\n").text(&m.content).text("\n").mark("</tool_response>");
+                if tool(rest.get(i + 1)) {
+                    continue;
+                }
+            } else {
+                p.mark("<|im_start|>").text(&m.role).text("\n").text(&m.content);
+                for (k, (name, arguments)) in m.calls.iter().enumerate() {
+                    if k > 0 || !m.content.is_empty() {
+                        p.text("\n");
+                    }
+                    p.mark("<tool_call>").text("\n{\"name\": \"").text(name).text("\", \"arguments\": ").text(arguments);
+                    p.text("}\n").mark("</tool_call>");
+                }
+            }
+            p.mark("<|im_end|>").text("\n");
+        }
+        p.mark("<|im_start|>").text("assistant\n");
+        p.finish()
     }
 
     /// Merge the best-ranked pair first; heap plus linked list keeps this O(n log n).

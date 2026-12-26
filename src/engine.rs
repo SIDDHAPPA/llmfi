@@ -1,11 +1,13 @@
-//! Text generation: prompt-prefix reuse, sampling, stop handling and UTF-8 safe streaming.
+//! Text generation: several requests at a time, prompt-prefix reuse, sampling, stop handling and UTF-8 safe streaming.
 
+use crate::cache::Stats;
 use crate::model::Model;
 use crate::tokenizer::Tokenizer;
 use anyhow::{ensure, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone)]
 pub struct Params {
@@ -41,98 +43,294 @@ pub enum Finish {
     Cancelled,
 }
 
+/// What a request's owner hears about it.
+#[derive(Debug)]
+pub enum Update {
+    Text(String),
+    Done(Finish, Timing),
+    Failed(String),
+}
+
+/// A request. Dropping the receiver of `tx` cancels it.
+pub struct Job {
+    pub prompt: Vec<u32>,
+    pub params: Params,
+    pub tx: UnboundedSender<Update>,
+}
+
+/// A conversation whose keys and values are kept for the next message.
+#[derive(Default)]
+struct Session {
+    /// Tokens whose keys and values are currently stored.
+    tokens: Vec<u32>,
+    /// Tokens that the running request may still grow to. Zero when idle.
+    reserved: usize,
+    last_used: u64,
+}
+
+struct Running {
+    job: Job,
+    session: usize,
+    /// Token to feed next; `None` while the prompt is being read.
+    next: Option<u32>,
+    max: usize,
+    sampler: Sampler,
+    text: Streamer,
+    t: Timing,
+    start: Instant,
+    before: (Stats, u64),
+}
+
+/// Prompt tokens read at once while others are writing, and tokens they write before the next part.
+const PART: usize = 1024;
+const TURNS: usize = 8;
+
 pub struct Engine {
     pub model: Model,
     pub tok: Arc<Tokenizer>,
-    /// Tokens whose keys and values are currently stored.
-    cached: Vec<u32>,
+    sessions: Vec<Session>,
+    waiting: VecDeque<Job>,
+    running: Vec<Running>,
+    turns: usize,
+    clock: u64,
+    /// The request that finished last.
+    pub last: Option<Timing>,
 }
 
 impl Engine {
     pub fn new(model: Model, tok: Arc<Tokenizer>) -> Self {
-        Self { model, tok, cached: vec![] }
+        let sessions = (0..model.sessions()).map(|_| Session::default()).collect();
+        Self { model, tok, sessions, waiting: VecDeque::new(), running: vec![], turns: 0, clock: 0, last: None }
     }
 
-    fn feed(&mut self, tokens: &[u32], logits: bool) -> Result<Vec<f32>> {
-        let out = self.model.forward(tokens, self.cached.len(), logits)?;
-        self.cached.extend(tokens);
-        Ok(out)
+    pub fn submit(&mut self, job: Job) {
+        self.waiting.push_back(job);
+    }
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+    pub fn running(&self) -> usize {
+        self.running.len()
     }
 
-    /// Process a prompt and return the logits after its last token. `None` if cancelled.
-    pub fn prompt(&mut self, prompt: &[u32], alive: &dyn Fn() -> bool) -> Result<Option<(Vec<f32>, usize)>> {
-        ensure!(!prompt.is_empty(), "empty prompt");
-        ensure!(prompt.len() < self.model.ctx(), "prompt does not fit the context");
+    /// Do a small piece of work for the submitted requests. Errors go to the requests concerned.
+    pub fn step(&mut self) {
+        for i in (0..self.running.len()).rev() {
+            if self.running[i].job.tx.is_closed() {
+                self.end(i, Finish::Cancelled);
+            }
+        }
+        self.waiting.retain(|j| !j.tx.is_closed());
+        while self.running.len() < self.sessions.len() {
+            let Some(job) = self.waiting.pop_front() else { break };
+            if job.prompt.is_empty() || job.prompt.len() >= self.model.ctx() {
+                let _ = job.tx.send(Update::Failed("the prompt is empty or does not fit the context".into()));
+                continue;
+            }
+            match self.place(&job.prompt, job.params.max_tokens) {
+                Ok(Some((session, same, max))) => self.begin(job, session, same, max),
+                Ok(None) => {
+                    self.waiting.push_front(job);
+                    break;
+                }
+                Err(e) => _ = job.tx.send(Update::Failed(format!("{e:#}"))),
+            }
+        }
+        let reading = self.running.iter().position(|r| r.next.is_none());
+        let writing = self.running.iter().any(|r| r.next.is_some());
+        match reading {
+            Some(i) if !writing || self.turns == 0 => {
+                self.turns = TURNS;
+                self.read(i, if writing { PART } else { usize::MAX });
+            }
+            _ if writing => {
+                self.turns = self.turns.saturating_sub(1);
+                self.write();
+            }
+            _ => {}
+        }
+    }
+
+    /// Find a session and RAM for a prompt: (session, tokens it already holds, most tokens to write).
+    /// `None` means that a running request has to finish first.
+    fn place(&mut self, prompt: &[u32], max: usize) -> Result<Option<(usize, usize, usize)>> {
+        let max = max.min(self.model.ctx() - prompt.len());
         // The last token always has to run, since its logits are needed.
-        let same = self.cached.iter().zip(&prompt[..prompt.len() - 1]).take_while(|(a, b)| a == b).count();
-        self.cached.truncate(same);
-        let mut logits = vec![];
-        let chunks = prompt[same..].chunks(self.model.max_batch());
-        let last = chunks.len() - 1;
-        for (i, c) in chunks.enumerate() {
-            if !alive() {
-                return Ok(None);
-            }
-            logits = self.feed(c, i == last)?;
+        let useful = &prompt[..prompt.len() - 1];
+        let same: Vec<usize> =
+            self.sessions.iter().map(|s| s.tokens.iter().zip(useful).take_while(|(a, b)| a == b).count()).collect();
+        let idle: Vec<usize> = (0..same.len()).filter(|&i| self.sessions[i].reserved == 0).collect();
+        // Go on in a session if this continues it, or asks for its last answer again.
+        let own = |&i: &usize| same[i] > 0 && (same[i] == useful.len() || 2 * same[i] >= self.sessions[i].tokens.len());
+        let own = idle.iter().copied().filter(own).max_by_key(|&i| same[i]);
+        // Otherwise take the one that is empty or was used the longest ago, and copy a beginning that it
+        // shares with another, such as a system prompt.
+        let oldest = idle.iter().copied().min_by_key(|&i| (!self.sessions[i].tokens.is_empty(), self.sessions[i].last_used));
+        let Some(mut to) = own.or(oldest) else { return Ok(None) };
+        let from = (0..same.len()).max_by_key(|&i| (same[i], i == to)).unwrap();
+
+        let limit = self.model.kv_limit();
+        let used = |i: usize| self.model.kv_used(i).max(self.model.kv_bytes(self.sessions[i].reserved));
+        let busy: usize = (0..same.len()).filter(|i| !idle.contains(i)).map(used).sum();
+        // Conversations to forget, the oldest first, until there is room.
+        let plan = |to: usize| {
+            let own = used(to).max(self.model.kv_bytes(prompt.len() + max));
+            let mut others: Vec<usize> = idle.iter().copied().filter(|&i| i != to).collect();
+            others.sort_by_key(|&i| (i == from, self.sessions[i].last_used));
+            let mut total = busy + own + others.iter().map(|&i| used(i)).sum::<usize>();
+            others.retain(|&i| {
+                let forget = total > limit;
+                total -= if forget { used(i) } else { 0 };
+                forget
+            });
+            (total <= limit).then_some(others)
+        };
+        let Some(mut forget) = plan(to) else { return Ok(None) };
+        if forget.contains(&from) {
+            to = from;
+            let Some(f) = plan(to) else { return Ok(None) };
+            forget = f;
         }
-        Ok(Some((logits, same)))
+        for i in forget {
+            self.sessions[i].tokens.clear();
+            self.model.forget(i)?;
+        }
+        if from != to && same[from] > same[to] {
+            self.model.copy(from, to, same[from]);
+            self.sessions[to].tokens = prompt[..same[from]].to_vec();
+        }
+        Ok(Some((to, same[from], max)))
     }
 
-    /// Generate, passing text to `emit`. Generation ends early when `emit` returns false.
-    pub fn generate(
-        &mut self,
-        prompt: &[u32],
-        p: &Params,
-        alive: &dyn Fn() -> bool,
-        emit: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<(Finish, Timing)> {
-        let (before, skipped) = (self.model.cache.stats, self.model.skipped);
-        let start = Instant::now();
-        let mut t = Timing { prompt_tokens: prompt.len(), ..Default::default() };
-        let Some((mut logits, same)) = self.prompt(prompt, alive)? else { return Ok((Finish::Cancelled, t)) };
-        t.cached_tokens = same;
-        t.prompt_seconds = start.elapsed().as_secs_f64();
+    fn begin(&mut self, job: Job, session: usize, same: usize, max: usize) {
+        let s = &mut self.sessions[session];
+        s.tokens.truncate(same);
+        s.reserved = job.prompt.len() + max;
+        self.running.push(Running {
+            session,
+            next: None,
+            max,
+            sampler: Sampler { rng: job.params.seed, counts: HashMap::new() },
+            text: Streamer { buf: vec![], stop: job.params.stop.clone() },
+            t: Timing { prompt_tokens: job.prompt.len(), cached_tokens: same, ..Default::default() },
+            start: Instant::now(),
+            before: (self.model.cache.stats, self.model.skipped),
+            job,
+        });
+    }
 
-        let gen = Instant::now();
-        let max = p.max_tokens.min(self.model.ctx() - prompt.len());
-        let mut sampler = Sampler { rng: p.seed, counts: HashMap::new() };
-        let mut text = Streamer { buf: vec![], stop: &p.stop };
-        let tok = self.tok.clone();
-        let mut finish = Finish::Length;
-        while t.completion_tokens < max {
-            let id = sampler.pick(&mut logits, p);
-            t.completion_tokens += 1;
-            if tok.stop_ids.contains(&id) {
-                finish = Finish::Stop;
-                break;
-            }
-            let (out, stopped) = text.push(tok.bytes(id));
-            if !out.is_empty() && !emit(&out) || !alive() {
-                finish = Finish::Cancelled;
-                break;
-            }
-            if stopped {
-                finish = Finish::Stop;
-                text.buf.clear();
-                break;
-            }
-            if t.completion_tokens < max {
-                logits = self.feed(&[id], true)?;
+    /// Read the next part of a prompt, and pick the first token after its end.
+    fn read(&mut self, i: usize, most: usize) {
+        let r = &self.running[i];
+        let done = self.sessions[r.session].tokens.len();
+        let to = r.job.prompt.len().min(done + most.min(self.model.good_batch()));
+        let last = to == r.job.prompt.len();
+        match self.model.forward(r.session, &r.job.prompt[done..to], done, last) {
+            Err(e) => self.fail(i, &e),
+            Ok(mut logits) => {
+                self.sessions[r.session].tokens.extend(&r.job.prompt[done..to]);
+                if last {
+                    let r = &mut self.running[i];
+                    r.t.prompt_seconds = r.start.elapsed().as_secs_f64();
+                    r.start = Instant::now();
+                    let end = if r.max == 0 { Some(Finish::Length) } else { self.pick(i, &mut logits) };
+                    if let Some(f) = end {
+                        self.end(i, f);
+                    }
+                }
             }
         }
-        let rest = text.finish();
-        if finish != Finish::Cancelled && !rest.is_empty() {
-            emit(&rest);
+    }
+
+    /// One token for everyone who is writing.
+    fn write(&mut self) {
+        let who: Vec<usize> = (0..self.running.len()).filter(|&i| self.running[i].next.is_some()).collect();
+        let row = |&i: &usize| {
+            let r = &self.running[i];
+            (r.session, r.next.unwrap(), self.sessions[r.session].tokens.len())
+        };
+        let rows: Vec<_> = who.iter().map(row).collect();
+        let result = self.model.forward_each(&rows);
+        // Backwards, since requests that end are removed.
+        for (k, &i) in who.iter().enumerate().rev() {
+            match &result {
+                Err(e) => self.fail(i, e),
+                Ok(logits) => {
+                    self.sessions[rows[k].0].tokens.push(rows[k].1);
+                    let vocab = logits.len() / rows.len();
+                    if let Some(f) = self.pick(i, &mut logits[k * vocab..][..vocab].to_vec()) {
+                        self.end(i, f);
+                    }
+                }
+            }
         }
-        t.generation_seconds = gen.elapsed().as_secs_f64();
-        t.tokens_per_second = t.completion_tokens as f64 / t.generation_seconds.max(1e-9);
-        let s = self.model.cache.stats;
-        let (h, m) = (s.hits - before.hits, s.misses - before.misses);
+    }
+
+    /// Choose a request's next token and pass on its text. Returns why it ended, if it did.
+    fn pick(&mut self, i: usize, logits: &mut [f32]) -> Option<Finish> {
+        let r = &mut self.running[i];
+        let id = r.sampler.pick(logits, &r.job.params);
+        r.t.completion_tokens += 1;
+        if self.tok.stop_ids.contains(&id) {
+            return Some(Finish::Stop);
+        }
+        let (out, stopped) = r.text.push(self.tok.bytes(id));
+        if !out.is_empty() && r.job.tx.send(Update::Text(out)).is_err() {
+            return Some(Finish::Cancelled);
+        }
+        if stopped {
+            r.text.buf.clear();
+            return Some(Finish::Stop);
+        }
+        r.next = Some(id);
+        (r.t.completion_tokens >= r.max).then_some(Finish::Length)
+    }
+
+    fn end(&mut self, i: usize, finish: Finish) {
+        let mut r = self.running.remove(i);
+        self.release(r.session);
+        let rest = r.text.finish();
+        if !rest.is_empty() {
+            let _ = r.job.tx.send(Update::Text(rest));
+        }
+        let t = &mut r.t;
+        if t.completion_tokens > 0 {
+            t.generation_seconds = r.start.elapsed().as_secs_f64();
+            t.tokens_per_second = t.completion_tokens as f64 / t.generation_seconds.max(1e-9);
+        }
+        // Counted over the request's lifetime, so these include what ran at the same time.
+        let (s, before) = (self.model.cache.stats, r.before.0);
+        let (h, m, left_out) = (s.hits - before.hits, s.misses - before.misses, self.model.skipped - r.before.1);
         t.expert_hit_rate = h as f64 / (h + m).max(1) as f64;
-        let left_out = self.model.skipped - skipped;
         t.experts_skipped = left_out as f64 / (h + m + left_out).max(1) as f64;
         t.gb_read = (s.bytes_read - before.bytes_read) as f64 / 1e9;
-        Ok((finish, t))
+        self.last = Some(r.t);
+        let _ = r.job.tx.send(Update::Done(finish, r.t));
+    }
+
+    fn fail(&mut self, i: usize, e: &anyhow::Error) {
+        eprintln!("generation failed: {e:#}");
+        let r = self.running.remove(i);
+        self.release(r.session);
+        let _ = r.job.tx.send(Update::Failed("generation failed; see the server log".into()));
+    }
+
+    fn release(&mut self, session: usize) {
+        self.clock += 1;
+        self.sessions[session].reserved = 0;
+        self.sessions[session].last_used = self.clock;
+    }
+
+    /// Logits after the last token of a prompt. For checks; not to be mixed with requests.
+    pub fn logits(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!prompt.is_empty() && prompt.len() < self.model.ctx(), "the prompt is empty or does not fit the context");
+        self.sessions[0].tokens.clear();
+        let (mut out, mut pos) = (vec![], 0);
+        for c in prompt.chunks(self.model.max_batch()) {
+            pos += c.len();
+            out = self.model.forward(0, c, pos - c.len(), pos == prompt.len())?;
+        }
+        Ok(out)
     }
 }
 
@@ -192,12 +390,12 @@ impl Sampler {
 }
 
 /// Holds back incomplete UTF-8 and text that may turn out to be the start of a stop string.
-struct Streamer<'a> {
+struct Streamer {
     buf: Vec<u8>,
-    stop: &'a [String],
+    stop: Vec<String>,
 }
 
-impl Streamer<'_> {
+impl Streamer {
     fn push(&mut self, bytes: &[u8]) -> (String, bool) {
         self.buf.extend(bytes);
         let find = |s: &String| self.buf.windows(s.len()).position(|w| w == s.as_bytes());
@@ -231,7 +429,7 @@ mod tests {
     #[test]
     fn streaming_respects_stops_and_utf8() {
         let stop = vec!["END".to_string()];
-        let mut s = Streamer { buf: vec![], stop: &stop };
+        let mut s = Streamer { buf: vec![], stop };
         assert_eq!(s.push(b"hi E"), ("hi ".into(), false));
         assert_eq!(s.push(b"N"), ("".into(), false));
         assert_eq!(s.push(b"x"), ("ENx".into(), false));

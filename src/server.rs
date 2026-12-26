@@ -1,8 +1,10 @@
-//! OpenAI-compatible HTTP API. One engine thread serves requests in order from a bounded queue.
+//! OpenAI-compatible HTTP API. One engine thread takes requests from a bounded queue and works on
+//! several at a time.
 
-use crate::engine::{Engine, Finish, Params, Timing};
+use crate::engine::{Engine, Finish, Job, Params, Timing, Update};
 use crate::mem;
 use crate::tokenizer::{Message, Tokenizer};
+use crate::tools::{to_json, Parser, Piece};
 use anyhow::{Context, Result};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -24,18 +26,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 const QUEUE: usize = 32;
-
-enum Update {
-    Text(String),
-    Done(Finish, Timing),
-    Failed(String),
-}
-
-struct Job {
-    prompt: Vec<u32>,
-    params: Params,
-    tx: mpsc::UnboundedSender<Update>,
-}
 
 #[derive(Clone)]
 struct App {
@@ -68,31 +58,30 @@ pub fn serve(mut engine: Engine, cfg: Config) -> Result<()> {
             "parameters": engine.model.parameters,
             "context": engine.model.ctx(),
             "threads": engine.model.threads(),
+            "sessions": engine.model.sessions(),
             "memory_plan": engine.model.plan,
         })),
         last: last.clone(),
         ids: Arc::new(AtomicU64::new(1)),
     };
     std::thread::Builder::new().name("engine".into()).spawn(move || {
-        while let Some(Job { prompt, params, tx }) = rx.blocking_recv() {
-            if tx.is_closed() {
-                continue;
+        loop {
+            // Sleep only when there is nothing to do. Requests beyond the next few stay in the channel, which is bounded.
+            if engine.waiting() + engine.running() == 0 {
+                let Some(job) = rx.blocking_recv() else { return };
+                engine.submit(job);
             }
-            let alive = || !tx.is_closed();
-            let r = engine.generate(&prompt, &params, &alive, &mut |s| tx.send(Update::Text(s.into())).is_ok());
-            let c = &engine.model.cache;
-            match r {
-                Ok((finish, t)) => {
-                    *last.lock().unwrap() = json!({
-                        "timing": t, "totals": c.stats, "experts_in_ram": c.resident(),
-                        "expert_cache_bytes": c.used(), "expert_cache_limit": c.cap(),
-                    });
-                    let _ = tx.send(Update::Done(finish, t));
-                }
-                Err(e) => {
-                    eprintln!("generation failed: {e:#}");
-                    let _ = tx.send(Update::Failed("generation failed; see the server log".into()));
-                }
+            while engine.waiting() < engine.model.sessions() {
+                let Ok(job) = rx.try_recv() else { break };
+                engine.submit(job);
+            }
+            engine.step();
+            if let Some(t) = engine.last.take() {
+                let c = &engine.model.cache;
+                *last.lock().unwrap() = json!({
+                    "timing": t, "totals": c.stats, "experts_in_ram": c.resident(),
+                    "expert_cache_bytes": c.used(), "expert_cache_limit": c.cap(),
+                });
             }
         }
     })?;
@@ -200,6 +189,8 @@ struct StreamOptions {
 struct ChatRequest {
     messages: Vec<ChatMessage>,
     tools: Option<Vec<Value>>,
+    tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
     #[serde(flatten)]
     common: Common,
 }
@@ -208,6 +199,7 @@ struct ChatRequest {
 struct ChatMessage {
     role: String,
     content: Option<Content>,
+    tool_calls: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -261,9 +253,17 @@ async fn chat(
     body: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(req) = body.map_err(|e| ApiError(e.status(), e.body_text()))?;
-    if req.tools.is_some_and(|t| !t.is_empty()) {
-        return Err(bad("tools are not supported"));
-    }
+    let (prompt, tools, common) = chat_prompt(&app.tok, req)?;
+    respond(app, prompt, common, true, tools).await
+}
+
+/// Token ids that a chat request, given as JSON, is turned into.
+pub fn inspect_chat(tok: &Tokenizer, request: &str) -> Result<Vec<u32>> {
+    let (prompt, ..) = chat_prompt(tok, serde_json::from_str(request)?).map_err(|e| anyhow::anyhow!(e.1))?;
+    Ok(prompt)
+}
+
+fn chat_prompt(tok: &Tokenizer, req: ChatRequest) -> Result<(Vec<u32>, Option<Tools>, Common), ApiError> {
     if req.messages.is_empty() {
         return Err(bad("messages must not be empty"));
     }
@@ -273,6 +273,7 @@ async fn chat(
             "system" | "developer" => "system",
             "user" => "user",
             "assistant" => "assistant",
+            "tool" => "tool",
             r => return Err(bad(format!("unsupported role {r:?}"))),
         };
         let content = match m.content {
@@ -284,10 +285,113 @@ async fn chat(
                 texts.ok_or_else(|| bad("only text content is supported"))?.concat()
             }
         };
-        messages.push(Message { role: role.into(), content });
+        let calls = m.tool_calls.unwrap_or_default().iter().map(past_call).collect::<Option<_>>();
+        let calls = calls.ok_or_else(|| bad("tool_calls need a function with a name and JSON arguments"))?;
+        messages.push(Message { role: role.into(), content, calls });
     }
-    let prompt = app.tok.chat(&messages);
-    respond(app, prompt, req.common, true).await
+    let tools = Tools::new(tok, req.tools.unwrap_or_default(), req.tool_choice, req.parallel_tool_calls)?;
+    let mut prompt = tok.chat(&messages, tools.as_ref().map_or(&[], |t| &t.list));
+    if let Some(t) = &tools {
+        tok.encode_with_special(&t.start, &mut prompt);
+    }
+    Ok((prompt, tools, req.common))
+}
+
+/// Name and arguments of a call in an earlier assistant message.
+fn past_call(c: &Value) -> Option<(String, String)> {
+    let f = c.get("function")?;
+    let arguments = match f.get("arguments")? {
+        Value::String(s) if s.trim().is_empty() => "{}".into(),
+        Value::String(s) => serde_json::from_str::<Value>(s).ok().map(|_| s.clone())?,
+        v => to_json(v),
+    };
+    Some((f.get("name")?.as_str()?.into(), arguments))
+}
+
+struct Tools {
+    /// JSON of each tool.
+    list: Vec<String>,
+    /// What the answer has to begin with, to force a call.
+    start: String,
+    one_call: bool,
+}
+
+impl Tools {
+    fn new(tok: &Tokenizer, tools: Vec<Value>, choice: Option<Value>, parallel: Option<bool>) -> Result<Option<Self>, ApiError> {
+        let name = |t: &Value| t["function"]["name"].as_str().map(str::to_string);
+        let names: Vec<String> = tools
+            .iter()
+            .map(|t| name(t).filter(|n| t["type"] == "function" && !n.is_empty()))
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("every tool must have the type \"function\" and a function name"))?;
+        let mut one_call = parallel == Some(false);
+        let choice = choice.unwrap_or(Value::Null);
+        let start = match (choice.as_str(), name(&choice)) {
+            (Some("none"), _) => return Ok(None),
+            (Some("auto"), _) => String::new(),
+            _ if choice.is_null() => String::new(),
+            (Some("required"), _) if !names.is_empty() => "<tool_call>\n{\"name\": \"".into(),
+            (None, Some(n)) if names.contains(&n) => {
+                one_call = true;
+                format!("<tool_call>\n{{\"name\": {}, \"arguments\": ", json!(n))
+            }
+            _ => return Err(bad("tool_choice must be none, auto, required or one of the tools")),
+        };
+        if tools.is_empty() {
+            return Ok(None);
+        }
+        if !tok.tools {
+            return Err(bad("this model does not use the supported tool call format"));
+        }
+        Ok(Some(Self { list: tools.iter().map(to_json).collect(), start, one_call }))
+    }
+}
+
+/// Turns the engine's text into message parts, and counts the calls.
+struct Answer {
+    parser: Option<Parser>,
+    calls: usize,
+    id: String,
+}
+
+impl Answer {
+    fn pieces(&mut self, new: Vec<Piece>) -> Vec<Part> {
+        new.into_iter()
+            .map(|p| match p {
+                Piece::Text(t) => Part::Text(t),
+                Piece::Call { name, arguments } => {
+                    self.calls += 1;
+                    let id = format!("call_{}_{}", self.id, self.calls);
+                    Part::Call(json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}))
+                }
+            })
+            .collect()
+    }
+    fn push(&mut self, t: String) -> Vec<Part> {
+        match &mut self.parser {
+            None => vec![Part::Text(t)],
+            Some(p) => {
+                let new = p.push(&t);
+                self.pieces(new)
+            }
+        }
+    }
+    fn finish(&mut self) -> Vec<Part> {
+        let new = self.parser.as_mut().map(|p| p.finish()).unwrap_or_default();
+        self.pieces(new)
+    }
+    fn reason(&self, f: Finish) -> &'static str {
+        match f {
+            Finish::Length => "length",
+            _ if self.calls > 0 => "tool_calls",
+            _ => "stop",
+        }
+    }
+}
+
+enum Part {
+    Text(String),
+    Call(Value),
 }
 
 async fn completions(
@@ -297,11 +401,14 @@ async fn completions(
     let Json(req) = body.map_err(|e| ApiError(e.status(), e.body_text()))?;
     let mut prompt = vec![];
     app.tok.encode_with_special(&req.prompt, &mut prompt);
-    respond(app, prompt, req.common, false).await
+    respond(app, prompt, req.common, false, None).await
 }
 
-async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool) -> Result<Response, ApiError> {
-    let params = common.params()?;
+async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool, tools: Option<Tools>) -> Result<Response, ApiError> {
+    let mut params = common.params()?;
+    if tools.as_ref().is_some_and(|t| t.one_call) {
+        params.stop.push("</tool_call>".into());
+    }
     if prompt.is_empty() {
         return Err(bad("prompt must not be empty"));
     }
@@ -315,7 +422,9 @@ async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool) -> Resu
     })?;
 
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let id = format!("{}-{created}-{}", if chat { "chatcmpl" } else { "cmpl" }, app.ids.fetch_add(1, Relaxed));
+    let number = format!("{created}-{}", app.ids.fetch_add(1, Relaxed));
+    let id = format!("{}-{number}", if chat { "chatcmpl" } else { "cmpl" });
+    let mut answer = Answer { parser: tools.map(|t| Parser::new(&t.start)), calls: 0, id: number };
     let object = match (chat, common.stream) {
         (true, true) => "chat.completion.chunk",
         (true, false) => "chat.completion",
@@ -324,16 +433,32 @@ async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool) -> Resu
     let envelope = json!({"id": id, "object": object, "created": created, "model": &*app.model_id});
 
     if !common.stream {
-        let mut text = String::new();
+        let (mut text, mut calls) = (String::new(), vec![]);
+        let mut add = |parts: Vec<Part>| {
+            for p in parts {
+                match p {
+                    Part::Text(t) => text.push_str(&t),
+                    Part::Call(c) => calls.push(c),
+                }
+            }
+        };
         loop {
             match rx.recv().await {
-                Some(Update::Text(t)) => text.push_str(&t),
+                Some(Update::Text(t)) => add(answer.push(t)),
                 Some(Update::Done(f, t)) => {
+                    add(answer.finish());
                     let mut r = envelope;
                     r["choices"] = if chat {
-                        json!([{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason(f)}])
+                        let mut m = json!({"role": "assistant", "content": text});
+                        if !calls.is_empty() {
+                            m["tool_calls"] = json!(calls);
+                            if text.is_empty() {
+                                m["content"] = Value::Null;
+                            }
+                        }
+                        json!([{"index": 0, "message": m, "finish_reason": answer.reason(f)}])
                     } else {
-                        json!([{"index": 0, "text": text, "finish_reason": reason(f)}])
+                        json!([{"index": 0, "text": text, "finish_reason": answer.reason(f)}])
                     };
                     r["usage"] = usage(&t);
                     r["timing"] = json!(t);
@@ -353,27 +478,39 @@ async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool) -> Resu
         r
     };
     let first = chat.then(|| chunk(json!({"role": "assistant", "content": ""}), None).to_string());
-    let updates = UnboundedReceiverStream::new(rx).flat_map(move |u| stream::iter(match u {
-        Update::Text(t) => vec![chunk(if chat { json!({"content": t}) } else { json!(t) }, None).to_string()],
-        Update::Failed(m) => vec![json!({"error": {"message": m, "type": "server_error"}}).to_string()],
-        Update::Done(f, t) => {
-            let mut v = vec![chunk(if chat { json!({}) } else { json!("") }, Some(reason(f))).to_string()];
-            if with_usage {
-                let mut r = chunk(Value::Null, None);
-                r["choices"] = json!([]);
-                r["usage"] = usage(&t);
-                v.push(r.to_string());
+    let updates = UnboundedReceiverStream::new(rx).flat_map(move |u| {
+        let mut sent = 0;
+        let mut send = |parts: Vec<Part>, before: usize| -> Vec<String> {
+            let one = |p| match p {
+                Part::Text(t) => chunk(if chat { json!({"content": t}) } else { json!(t) }, None).to_string(),
+                Part::Call(mut c) => {
+                    c["index"] = json!(before + sent);
+                    sent += 1;
+                    chunk(json!({"tool_calls": [c]}), None).to_string()
+                }
+            };
+            parts.into_iter().map(one).collect()
+        };
+        let before = answer.calls;
+        stream::iter(match u {
+            Update::Text(t) => send(answer.push(t), before),
+            Update::Failed(m) => vec![json!({"error": {"message": m, "type": "server_error"}}).to_string()],
+            Update::Done(f, t) => {
+                let mut v = send(answer.finish(), before);
+                v.push(chunk(if chat { json!({}) } else { json!("") }, Some(answer.reason(f))).to_string());
+                if with_usage {
+                    let mut r = chunk(Value::Null, None);
+                    r["choices"] = json!([]);
+                    r["usage"] = usage(&t);
+                    v.push(r.to_string());
+                }
+                v.push("[DONE]".into());
+                v
             }
-            v.push("[DONE]".into());
-            v
-        }
-    }));
+        })
+    });
     let events = stream::iter(first).chain(updates).map(|d| Ok::<_, Infallible>(Event::default().data(d)));
     Ok(Sse::new(events).keep_alive(KeepAlive::default()).into_response())
-}
-
-fn reason(f: Finish) -> &'static str {
-    if f == Finish::Length { "length" } else { "stop" }
 }
 
 fn usage(t: &Timing) -> Value {

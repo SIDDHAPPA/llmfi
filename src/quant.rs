@@ -426,7 +426,8 @@ pub fn dot_rows<'a>(
     q: impl Fn(usize) -> &'a [Q8K],
     out: &mut [f32],
 ) {
-    let whole = matches!(kind, Kind::F32 | Kind::Q8_0) || out.len() == 1 || cfg!(feature = "exact");
+    // Unpacking a row once for several inputs only pays off with more than a few of them.
+    let whole = matches!(kind, Kind::F32 | Kind::Q8_0) || out.len() < 5 || cfg!(feature = "exact");
     if whole {
         for (i, o) in out.iter_mut().enumerate() {
             *o = dot_row(kind, row, x(i), q(i));

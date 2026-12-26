@@ -8,10 +8,11 @@ mod pool;
 mod quant;
 mod server;
 mod tokenizer;
+mod tools;
 
 use anyhow::{ensure, Result};
 use clap::{Args, Parser, Subcommand};
-use engine::{Engine, Params};
+use engine::{Engine, Job, Params, Update};
 use model::{Model, Options};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -66,6 +67,9 @@ enum Cmd {
         /// Require this bearer token
         #[arg(long, env = "LLMFI_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
+        /// Conversations kept in RAM and requests answered at the same time. RAM may allow fewer
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16))]
+        sessions: u8,
     },
     /// Answer one prompt in the terminal
     Run {
@@ -88,6 +92,9 @@ enum Cmd {
         m: ModelArgs,
         /// Raw prompts, processed one after another
         prompts: Vec<String>,
+        /// The prompts are chat requests in JSON
+        #[arg(long)]
+        chat: bool,
     },
     /// Read a text token by token and print, for each, how unexpected it was (negative log-probability)
     /// and which token was expected most (used by scripts/quality.py)
@@ -98,7 +105,7 @@ enum Cmd {
     },
 }
 
-fn load(a: &ModelArgs) -> Result<Engine> {
+fn load(a: &ModelArgs, sessions: usize) -> Result<Engine> {
     ensure!(a.ram_gb.is_finite() && a.ram_gb > 0.0, "--ram-gb must be positive");
     ensure!(a.half_life > 0.0, "--half-life must be positive");
     ensure!((0.0..=1.0).contains(&a.fast), "--fast takes a weight between 0 and 1");
@@ -108,6 +115,7 @@ fn load(a: &ModelArgs) -> Result<Engine> {
     let opt = Options {
         ram_bytes: (a.ram_gb * 1e9) as usize,
         ctx: a.ctx,
+        sessions,
         threads: a.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
         io_threads: a.io_threads,
         half_life: a.half_life,
@@ -129,31 +137,42 @@ fn load(a: &ModelArgs) -> Result<Engine> {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Serve { m, addr, api_key } => {
+        Cmd::Serve { m, addr, api_key, sessions } => {
             ensure!(api_key.as_deref() != Some(""), "the API key must not be empty");
             if !addr.ip().is_loopback() && api_key.is_none() {
                 eprintln!("warning: listening on {addr} without --api-key; anyone on the network can use it");
             }
-            let engine = load(&m)?;
+            let engine = load(&m, sessions as usize)?;
             let model_id = m.model.file_stem().map_or("model".into(), |s| s.to_string_lossy().into_owned());
             server::serve(engine, server::Config { addr, model_id, api_key })
         }
         Cmd::Run { m, prompt, n, temperature, seed, raw } => {
-            let mut e = load(&m)?;
+            let mut e = load(&m, 1)?;
             let mut ids = vec![];
             if raw {
                 e.tok.encode_with_special(&prompt, &mut ids);
             } else {
-                ids = e.tok.chat(&[Message { role: "user".into(), content: prompt }]);
+                ids = e.tok.chat(&[Message { role: "user".into(), content: prompt, calls: vec![] }], &[]);
             }
             let p = Params {
                 max_tokens: n, temperature, top_p: 0.8, top_k: 20,
                 presence_penalty: 0.0, frequency_penalty: 0.0, seed, stop: vec![],
             };
-            let (_, t) = e.generate(&ids, &p, &|| true, &mut |s| {
-                print!("{s}");
-                std::io::stdout().flush().is_ok()
-            })?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e.submit(Job { prompt: ids, params: p, tx });
+            let t = 'done: loop {
+                e.step();
+                while let Ok(u) = rx.try_recv() {
+                    match u {
+                        Update::Text(s) => {
+                            print!("{s}");
+                            std::io::stdout().flush()?;
+                        }
+                        Update::Done(_, t) => break 'done t,
+                        Update::Failed(m) => anyhow::bail!(m),
+                    }
+                }
+            };
             println!();
             let (now, peak) = mem::usage();
             eprintln!(
@@ -163,12 +182,16 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Inspect { m, prompts } => {
-            let mut e = load(&m)?;
+        Cmd::Inspect { m, prompts, chat } => {
+            let mut e = load(&m, 1)?;
             for p in prompts {
                 let mut ids = vec![];
-                e.tok.encode_with_special(&p, &mut ids);
-                let Some((l, _)) = e.prompt(&ids, &|| true)? else { continue };
+                if chat {
+                    ids = server::inspect_chat(&e.tok, &p)?;
+                } else {
+                    e.tok.encode_with_special(&p, &mut ids);
+                }
+                let l = e.logits(&ids)?;
                 let max = l.iter().copied().fold(f32::MIN, f32::max);
                 let norm = max + l.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
                 let mut top: Vec<usize> = (0..l.len()).collect();
@@ -179,13 +202,17 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Score { m, file } => {
-            let mut e = load(&m)?;
+            let mut e = load(&m, 1)?;
             let mut ids = vec![];
             e.tok.encode_with_special(&std::fs::read_to_string(file)?, &mut ids);
             ids.truncate(e.model.ctx());
             const START: usize = 32;
+            ensure!(ids.len() > START, "the text is too short");
+            let mut l = e.logits(&ids[..START])?;
             for n in START..ids.len() {
-                let Some((l, _)) = e.prompt(&ids[..n], &|| true)? else { continue };
+                if n > START {
+                    l = e.model.forward_each(&[(0, ids[n - 1], n - 1)])?;
+                }
                 let max = l.iter().copied().fold(f32::MIN, f32::max);
                 let norm = max + l.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
                 println!("{} {}", norm - l[ids[n] as usize], l.iter().position(|v| *v == max).unwrap_or(0));

@@ -15,6 +15,32 @@ PROMPTS = [
     # Long and varied: exercises the GPU path and most experts.
     open("src/cache.rs").read()[:7000] + "\n// In short, this file",
 ]
+TOOL = {"type": "function", "function": {
+    "name": "get_weather", "description": "Weather for a city, e.g. \"Zürich\"",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer", "minimum": 1}},
+                   "required": ["city"]}}}
+OTHER = {"type": "function", "function": {"name": "now", "description": "Time", "parameters": {"type": "object", "properties": {}}}}
+
+
+def call(name, arguments):
+    return {"id": "x", "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+# Chat requests; the prompt must match what the template in the file produces.
+CHATS = [
+    {"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
+                  {"role": "assistant", "content": "Hello!"}, {"role": "user", "content": "Bye\n"}]},
+    {"messages": [{"role": "user", "content": "Weather in Pune?"}], "tools": [TOOL]},
+    {"messages": [
+        {"role": "system", "content": "Be brief."}, {"role": "user", "content": "Pune and Goa?"},
+        {"role": "assistant", "content": "Let me check.", "tool_calls": [
+            call("get_weather", '{"city": "Pune"}'), call("get_weather", '{"city": "Goa", "days": 2}')]},
+        {"role": "tool", "tool_call_id": "x", "content": "31 °C"}, {"role": "tool", "tool_call_id": "x", "content": "29 °C"},
+        {"role": "assistant", "content": "31 and 29."}, {"role": "user", "content": "And the time?"},
+        {"role": "assistant", "content": "", "tool_calls": [call("now", "{}")]},
+        {"role": "tool", "tool_call_id": "x", "content": "12:00"}, {"role": "user", "content": "Thanks"}],
+     "tools": [TOOL, OTHER]},
+]
 PORT = 18181
 
 
@@ -32,6 +58,8 @@ a = a.parse_args()
 ours = subprocess.run(["target/release/llmfi", "inspect", "-m", a.model, "--ram-gb", a.ram_gb, *PROMPTS],
                       check=True, stdout=subprocess.PIPE, text=True).stdout.splitlines()
 ours = [json.loads(l) for l in ours]
+chats = subprocess.run(["target/release/llmfi", "inspect", "--chat", "-m", a.model, "--ram-gb", a.ram_gb, *map(json.dumps, CHATS)],
+                       check=True, stdout=subprocess.PIPE, text=True).stdout.splitlines()
 srv = subprocess.Popen(["llama-server", "-m", a.model, "--port", str(PORT), "-c", "4096", "-np", "1",
                         # Plain CPU kernels, so both engines round activations the same way.
                         "--device", "none", "--no-repack"],
@@ -59,6 +87,14 @@ try:
         ok &= same_ids and same_top and diff < 1.0
         print(f"tokens {len(ids):4} ids {'same' if same_ids else 'DIFFER'} | top-1 {'DIFFER' if not same_top else 'tie ' if gap else 'same'} "
               f"| max logprob difference {diff:.3f} | {prompt[:32]!r}")
+    for chat, line in zip(CHATS, chats):
+        text = post("/apply-template", chat)["prompt"]
+        ids = post("/tokenize", {"content": text, "add_special": False, "parse_special": True})["tokens"]
+        same = ids == json.loads(line)["tokens"]
+        ok &= same
+        print(f"tokens {len(ids):4} ids {'same' if same else 'DIFFER'} | chat with {len(chat.get('tools', []))} tools")
+        if not same:
+            print(text, ids, json.loads(line)["tokens"], sep="\n")
     print("PASS" if ok else "FAIL")
 finally:
     srv.terminate()

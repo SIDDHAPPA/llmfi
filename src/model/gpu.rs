@@ -43,7 +43,8 @@ struct Shared {
 pub struct Gpu {
     m: Metal,
     layers: Vec<LayerBufs>,
-    kv: [Buffer; 2],
+    /// Per session.
+    kv: Vec<[Buffer; 2]>,
     /// Widest feed-forward layer or expert.
     hidden: usize,
     pub max_batch: usize,
@@ -319,7 +320,7 @@ impl Gpu {
             Ffn::Moe { .. } => m.formats.iter().map(|f| f.hidden).max().unwrap_or(0),
         };
         // Most of the expert cache should survive a prompt.
-        let free = m.spare + m.cache.cap() - 2 * m.kv[0].len();
+        let free = m.spare + m.cache.cap() - 2 * m.kv[0].mem[0].len();
         let experts = free.min(m.cache.cap());
         let budget = free - experts + experts / 3;
         let mut max_batch = BATCH.min(s.ctx);
@@ -343,22 +344,41 @@ impl Gpu {
                 },
             });
         }
-        let kv = [metal.wrap(&m.kv[0])?, metal.wrap(&m.kv[1])?];
+        let kv = m.kv.iter().map(|k| Ok([metal.wrap(&k.mem[0])?, metal.wrap(&k.mem[1])?])).collect::<Result<_>>()?;
         Ok(Some(Self { m: metal, layers, kv, hidden, max_batch }))
+    }
+
+    pub(super) fn replace_kv(&mut self, session: usize, new: &Kv) -> Result<()> {
+        self.kv[session] = [self.m.wrap(&new.mem[0])?, self.m.wrap(&new.mem[1])?];
+        Ok(())
     }
 }
 
 impl Model {
     /// GPU version of the layer stack: updates `x` (one row per token) and the KV cache.
-    pub(super) fn layers_on_gpu(&mut self, g: &Gpu, x: &mut [f32], n: usize, pos: usize) -> Result<()> {
-        self.borrow(Work::bytes(self.s, g.hidden, n))?;
-        let r = self.gpu_layers(g, x, n, pos);
+    pub(super) fn layers_on_gpu(&mut self, g: &Gpu, x: &mut [f32], span: Span) -> Result<()> {
+        self.borrow(Work::bytes(self.s, g.hidden, span.n))?;
+        let r = self.gpu_layers(g, x, span);
         self.cache.settle();
         self.borrow(0)?;
         r
     }
 
-    fn gpu_layers(&mut self, g: &Gpu, x: &mut [f32], n: usize, pos: usize) -> Result<()> {
+    /// Largest batch whose working memory leaves most of the expert cache in place.
+    pub(super) fn gpu_batch(&self, g: &Gpu) -> usize {
+        let used: usize = self.kv.iter().map(|k| k.used).sum();
+        // The first session is always given room, as when the largest batch was chosen.
+        let free = self.spare + self.cache.cap() - used.max(2 * self.kv[0].mem[0].len());
+        let experts = free.min(self.cache.cap());
+        let mut n = g.max_batch;
+        while n > MIN_TOKENS && Work::bytes(self.s, g.hidden, n) > free - experts + experts / 3 {
+            n /= 2;
+        }
+        n
+    }
+
+    fn gpu_layers(&mut self, g: &Gpu, x: &mut [f32], span: Span) -> Result<()> {
+        let n = span.n;
         let mut w = Work::new(&g.m, self.s, g.hidden, n)?;
         // Room for the current layer, the next one, and as much again that stays cached.
         let ahead = n >= READ_AHEAD_TOKENS && self.s.experts > 0 && self.cache.window() >= 3 * self.s.experts;
@@ -366,13 +386,14 @@ impl Model {
             self.cache.load(0..self.s.experts)?;
         }
         for l in 0..self.layers.len() {
-            autoreleasepool(|_| self.gpu_layer(g, &mut w, l, x, n, pos, ahead)).with_context(|| format!("layer {l}"))?;
+            autoreleasepool(|_| self.gpu_layer(g, &mut w, l, x, span, ahead)).with_context(|| format!("layer {l}"))?;
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn gpu_layer(&mut self, g: &Gpu, w: &mut Work, l: usize, x: &mut [f32], n: usize, pos: usize, ahead: bool) -> Result<()> {
+    fn gpu_layer(&mut self, g: &Gpu, w: &mut Work, l: usize, x: &mut [f32], span: Span, ahead: bool) -> Result<()> {
+        let Span { session, pos, n } = span;
         let s = self.s;
         let (d, qdim, kv_dim) = (s.dim, s.heads * s.head_dim, s.kv_heads * s.head_dim);
         let layer = &self.layers[l];
@@ -392,11 +413,11 @@ impl Model {
 
         let (q, k) = (&mut w.q.mem.as_f32_mut()[..n * qdim], &mut w.k.mem.as_f32_mut()[..n * kv_dim]);
         position(&mut self.pool, s, layer, &self.rope_freq, q, k, pos);
-        store_kv(&mut self.pool, s, l, &mut self.kv, k, &w.v.mem.as_f32()[..n * kv_dim], pos);
+        store_kv(&mut self.pool, s, l, &mut self.kv[session].mem, k, &w.v.mem.as_f32()[..n * kv_dim], pos);
 
         let (c, e) = m.begin()?;
         let base = l * s.ctx * kv_dim * 2;
-        m.attention(&e, s, (pos, n), &w.q.gpu, [&g.kv[0], &g.kv[1]], base, &w.att.gpu);
+        m.attention(&e, s, (pos, n), &w.q.gpu, [&g.kv[session][0], &g.kv[session][1]], base, &w.att.gpu);
         barrier(&e);
         mul(&e, &bufs.o, &layer.o, &w.att.gpu, &w.y.gpu);
         commit(&c, &e);
