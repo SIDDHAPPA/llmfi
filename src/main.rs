@@ -44,7 +44,7 @@ struct ModelArgs {
     #[arg(long, default_value_t = 8)]
     io_threads: usize,
     /// Tokens after which a past use of an expert counts half
-    #[arg(long, default_value_t = 64.0)]
+    #[arg(long, default_value_t = 8.0)]
     half_life: f32,
     /// Process prompts on the CPU too
     #[arg(long)]
@@ -106,9 +106,9 @@ fn load(a: &ModelArgs) -> Result<Engine> {
     let gb = |b: usize| b as f64 / 1e9;
     let p = model.plan;
     eprintln!(
-        "{:.1}B parameters, limit {:.2} GB = weights {:.2} + KV {:.2} + working {:.2} + expert cache {:.2} (of {:.2} GB on SSD)",
+        "{:.1}B parameters, limit {:.2} GB = weights {:.2} + working {:.2} + experts and KV cache {:.2} ({:.2} GB of experts on SSD, KV cache up to {:.2})",
         model.parameters as f64 / 1e9,
-        gb(p.limit), gb(p.weights), gb(p.kv_cache), gb(p.scratch + p.reserve), gb(p.expert_cache), gb(p.experts_on_disk)
+        gb(p.limit), gb(p.weights), gb(p.scratch + p.reserve), gb(p.limit - p.weights - p.scratch - p.reserve), gb(p.experts_on_disk), gb(p.kv_cache)
     );
     eprintln!("prompts run on the {}", if model.uses_gpu() { "GPU" } else { "CPU" });
     Ok(Engine::new(model, tok))

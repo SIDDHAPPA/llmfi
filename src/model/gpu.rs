@@ -47,8 +47,6 @@ pub struct Gpu {
     /// Widest feed-forward layer or expert.
     hidden: usize,
     pub max_batch: usize,
-    /// RAM for working memory that need not be borrowed from the expert cache.
-    spare: usize,
 }
 
 /// Working memory for one batch. It exists only while a prompt is processed.
@@ -314,14 +312,16 @@ fn finish(c: &Commands) -> Result<()> {
 
 impl Gpu {
     /// `Ok(None)` when there is too little RAM for a useful batch.
-    pub(super) fn new(metal: Metal, m: &Model, spare: usize) -> Result<Option<Self>> {
+    pub(super) fn new(metal: Metal, m: &Model) -> Result<Option<Self>> {
         let s = m.s;
         let hidden = match &m.layers[0].ffn {
             Ffn::Dense { gate, .. } => gate.out,
             Ffn::Moe { .. } => m.formats.iter().map(|f| f.hidden).max().unwrap_or(0),
         };
         // Most of the expert cache should survive a prompt.
-        let budget = spare + m.cache.cap() / 3;
+        let free = m.spare + m.cache.cap() - 2 * m.kv[0].len();
+        let experts = free.min(m.cache.cap());
+        let budget = free - experts + experts / 3;
         let mut max_batch = BATCH.min(s.ctx);
         while Work::bytes(s, hidden, max_batch) > budget {
             max_batch /= 2;
@@ -344,17 +344,17 @@ impl Gpu {
             });
         }
         let kv = [metal.wrap(&m.kv[0])?, metal.wrap(&m.kv[1])?];
-        Ok(Some(Self { m: metal, layers, kv, hidden, max_batch, spare }))
+        Ok(Some(Self { m: metal, layers, kv, hidden, max_batch }))
     }
 }
 
 impl Model {
     /// GPU version of the layer stack: updates `x` (one row per token) and the KV cache.
     pub(super) fn layers_on_gpu(&mut self, g: &Gpu, x: &mut [f32], n: usize, pos: usize) -> Result<()> {
-        self.cache.lend(Work::bytes(self.s, g.hidden, n).saturating_sub(g.spare))?;
+        self.borrow(Work::bytes(self.s, g.hidden, n))?;
         let r = self.gpu_layers(g, x, n, pos);
         self.cache.settle();
-        self.cache.lend(0)?;
+        self.borrow(0)?;
         r
     }
 

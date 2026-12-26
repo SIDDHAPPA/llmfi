@@ -5,7 +5,7 @@
 //! On SSD: the experts (about 95% of the file), read through [`ExpertCache`], and the embedding
 //! table, of which a token needs a single row.
 
-use crate::buf::AlignedBuf;
+use crate::buf::{AlignedBuf, PAGE};
 use crate::cache::{ExpertCache, Part};
 use crate::gguf::{Gguf, Loaded, TensorInfo};
 use crate::pool::{Out, Pool};
@@ -116,6 +116,12 @@ pub struct Model {
     rope_freq: Vec<f32>,
     moe_out: AlignedBuf,
     cpu_batch: usize,
+    /// Experts loaded ahead for the coming layer.
+    ahead: Vec<usize>,
+    /// RAM that is free even with the expert cache at its largest.
+    spare: usize,
+    /// Bytes of the KV cache that have ever been written.
+    kv_used: usize,
     qbuf: Vec<Q8K>,
     pub cache: ExpertCache,
     pool: Pool,
@@ -187,7 +193,8 @@ impl Model {
              Raise --ram-gb or lower --ctx",
             gb(opt.ram_bytes), gb(weights), gb(2 * kv_half), gb(scratch + reserve)
         );
-        let cap = opt.ram_bytes - fixed;
+        // The KV cache only takes up RAM as a conversation grows; until then experts use its share.
+        let cap = opt.ram_bytes - fixed + 2 * kv_half;
 
         let vec = |name: String, len: usize| -> Result<Vec<f32>> {
             let t = g.tensor(&name)?;
@@ -254,15 +261,15 @@ impl Model {
         let parameters = g.tensors.values().map(|t| t.dims.iter().product::<usize>() as u64).sum();
 
         let cache = ExpertCache::new(g.file.as_raw_fd(), parts, cap, opt.io_threads, opt.half_life);
-        // One token must be able to hold all of its experts, plus room to swap.
+        // Even with a full context, one token must be able to hold all of its experts, plus room to swap.
+        let least = (cap - 2 * kv_half) / cache.largest().max(1);
         ensure!(
-            !moe || cache.window() >= 2 * s.experts_used,
+            !moe || least >= 2 * s.experts_used,
             "only {:.2} GB is left for experts. Raise --ram-gb or lower --ctx",
-            gb(cache.cap())
+            gb(cap - 2 * kv_half)
         );
         let expert_cache = cache.cap();
-        // RAM that neither the model nor its experts can use.
-        #[cfg(target_os = "macos")]
+        // RAM that would be left if all experts were cached.
         let spare = cap - expert_cache;
         #[allow(unused_mut)]
         let mut model = Self {
@@ -279,6 +286,9 @@ impl Model {
             rope_freq,
             moe_out: AlignedBuf::new(batch * s.experts_used * dim * 4)?,
             cpu_batch: batch,
+            ahead: vec![],
+            spare,
+            kv_used: 0,
             qbuf: vec![],
             cache,
             pool: Pool::new(opt.threads),
@@ -297,7 +307,7 @@ impl Model {
         };
         #[cfg(target_os = "macos")]
         if let Some(metal) = metal {
-            model.gpu = gpu::Gpu::new(metal, &model, spare)?;
+            model.gpu = gpu::Gpu::new(metal, &model)?;
         }
         Ok(model)
     }
@@ -328,6 +338,11 @@ impl Model {
         let (n, d) = (tokens.len(), self.s.dim);
         ensure!(n > 0 && n <= self.max_batch() && pos + n <= self.s.ctx, "token batch does not fit the context");
         let mut x = self.embed(tokens)?;
+        // Pages are never given back, so this only grows. One page extra per strip for alignment.
+        let strip = ((pos + n) * self.s.head_dim * 2).next_multiple_of(PAGE) + PAGE;
+        let kv = 2 * self.layers.len() * self.s.kv_heads * strip;
+        self.kv_used = self.kv_used.max(kv.min(2 * self.kv[0].len()));
+        self.borrow(0)?;
         self.cache.tick(n);
         self.run_layers(&mut x, n, pos)?;
         if !want_logits {
@@ -335,6 +350,11 @@ impl Model {
         }
         let last = normed(&mut self.pool, &x[(n - 1) * d..], &self.out_norm, self.s.eps);
         Ok(matmul(&mut self.pool, &mut self.qbuf, &self.head, &last))
+    }
+
+    /// Shrink the expert cache to make room for the KV cache and `extra` bytes.
+    fn borrow(&mut self, extra: usize) -> Result<()> {
+        self.cache.lend((self.kv_used + extra).saturating_sub(self.spare))
     }
 
     /// Updates `x` (one row per token) and the KV cache.
@@ -363,7 +383,14 @@ impl Model {
                     let f = matmul(&mut self.pool, &mut self.qbuf, down, &g);
                     add(&mut self.pool, x, &f, d);
                 }
-                Ffn::Moe { .. } => self.moe(l, &h, x, n).with_context(|| format!("layer {l}"))?,
+                Ffn::Moe { .. } => {
+                    let r = self.moe(l, &h, x, n);
+                    if r.is_err() {
+                        self.cache.settle();
+                        self.ahead.clear();
+                    }
+                    r.with_context(|| format!("layer {l}"))?
+                }
             }
         }
         Ok(())
@@ -449,6 +476,23 @@ impl Model {
         matmul(pool, &mut self.qbuf, &layer.o, &out)
     }
 
+    /// Experts that layer `l` will probably use, judged by the state before the previous layer's
+    /// experts have run. The top 8 guesses contain about 87% of the 8 that the router then picks.
+    fn predict(&mut self, l: usize, x: &[f32]) -> Vec<usize> {
+        let Shape { experts, experts_used: used, eps, .. } = self.s;
+        // Loading ahead must not crowd out what is cached.
+        if l == self.layers.len() || self.cache.window() < 4 * used {
+            return vec![];
+        }
+        let Ffn::Moe { router } = &self.layers[l].ffn else { unreachable!() };
+        let h = normed(&mut self.pool, x, &self.layers[l].ffn_norm, eps);
+        let logits = matmul(&mut self.pool, &mut self.qbuf, router, &h);
+        let mut order: Vec<usize> = (0..experts).collect();
+        order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        // Lower ranks are often wrong, and a wrong guess costs SSD time.
+        order[..(used * 5).div_ceil(8)].iter().map(|e| l * experts + e).collect()
+    }
+
     fn moe(&mut self, l: usize, h: &[f32], x: &mut [f32], n: usize) -> Result<()> {
         let Shape { dim: d, experts, experts_used: used, .. } = self.s;
         let Ffn::Moe { router } = &self.layers[l].ffn else { unreachable!() };
@@ -458,35 +502,43 @@ impl Model {
         let wanted: Vec<(usize, usize)> =
             (0..experts).filter(|&e| !uses[e].is_empty()).map(|e| (l * experts + e, uses[e].len())).collect();
 
+        let next = if n == 1 { self.predict(l + 1, x) } else { vec![] };
         quantize_rows(&mut self.pool, &mut self.qbuf, h, d);
         let (fmt, qh) = (self.formats[l], &self.qbuf[..]);
         let results = Out::new(&mut self.moe_out.as_f32_mut()[..n * used * d]);
         // Pinning at most half the cache leaves the hotter half in place during big batches.
         let window = (self.cache.window() / 2).max(used);
-        for group in wanted.chunks(window) {
-            let mut ready = self.cache.request(group)?;
-            let mut left = group.len();
-            while left > 0 {
+        for (i, group) in wanted.chunks(window).enumerate() {
+            self.cache.request(group)?;
+            if i == 0 {
+                self.cache.prefetch(&next)?;
+            }
+            let mut todo: Vec<usize> = group.iter().map(|g| g.0).collect();
+            while !todo.is_empty() {
+                let (ready, rest): (Vec<usize>, _) = todo.iter().partition(|&&id| self.cache.is_ready(id));
+                todo = rest;
                 if ready.is_empty() {
-                    ready = self.cache.wait(left)?;
+                    self.cache.wait(1)?;
+                    continue;
                 }
-                left -= ready.len();
-                let cache = &self.cache;
-                let tasks: Vec<_> = ready
+                let experts: Vec<_> = ready
                     .iter()
-                    .flat_map(|&id| {
-                        let parts = [0, 1, 2].map(|k| cache.part(id, k));
-                        uses[id % experts].chunks(16).map(move |c| (parts, c))
-                    })
+                    .map(|&id| ([0, 1, 2].map(|k| self.cache.part(id, k)), &uses[id % experts][..]))
                     .collect();
+                if n == 1 {
+                    run_for_one_token(&mut self.pool, fmt, &experts, h, qh, &results);
+                    continue;
+                }
+                let tasks: Vec<_> = experts.iter().flat_map(|(p, u)| u.chunks(16).map(move |c| (*p, c))).collect();
                 self.pool.run(tasks.len(), |i| {
                     let (parts, uses) = tasks[i];
                     run_expert(fmt, parts, h, qh, d, uses, &results, used);
                 });
-                ready.clear();
             }
             self.cache.release(group.iter().map(|g| g.0));
         }
+        // What was loaded ahead for this layer is now either used or not needed.
+        self.cache.release(std::mem::replace(&mut self.ahead, next).into_iter());
         let (moe_out, xo) = (self.moe_out.as_f32(), Out::new(x));
         self.pool.run(n, |t| {
             let x = unsafe { xo.range(t * d, d) };
@@ -595,6 +647,57 @@ fn run_expert(
             unsafe { out.range((t * used + k) * d + r, 1)[0] = weight * v };
         }
     }
+}
+
+/// Several experts applied to a single token, each split by rows so that all cores have work even
+/// when only one expert is ready.
+fn run_for_one_token(
+    pool: &mut Pool,
+    f: ExpertFormat,
+    experts: &[([&[u8]; 3], &[(usize, usize, f32)])],
+    h: &[f32],
+    qh: &[Q8K],
+    out: &Out<f32>,
+) {
+    let (d, w) = (h.len(), f.hidden);
+    // One matrix row times the token's activations.
+    let row = |kind: Kind, data: &[u8], r: usize, x: &[f32], q: &[Q8K]| {
+        let n = kind.row_bytes(x.len());
+        let mut y = [0.0];
+        dot_rows(kind, &data[r * n..(r + 1) * n], |_| x, |_| q, &mut y);
+        y[0]
+    };
+    const WIDE: usize = 64;
+    let mut act = vec![0.0; experts.len() * w];
+    let a = Out::new(&mut act);
+    let parts = w.div_ceil(WIDE);
+    pool.run(experts.len() * parts, |t| {
+        let ([gate, up, _], _) = experts[t / parts];
+        let from = t % parts * WIDE;
+        let a = unsafe { a.range(t / parts * w + from, WIDE.min(w - from)) };
+        let mut u = [0.0; WIDE];
+        for i in 0..a.len() {
+            a[i] = row(f.gate, gate, from + i, h, qh);
+            u[i] = row(f.up, up, from + i, h, qh);
+        }
+        swiglu(a, &u);
+    });
+    let blocks = if f.down == Kind::F32 { 0 } else { w / 256 };
+    let mut qa = vec![Q8K::ZERO; experts.len() * blocks];
+    if blocks > 0 {
+        quantize_row(&act, &mut qa);
+    }
+    const ROWS: usize = 128;
+    let parts = d.div_ceil(ROWS);
+    pool.run(experts.len() * parts, |t| {
+        let (e, from) = (t / parts, t % parts * ROWS);
+        let ([_, _, down], uses) = experts[e];
+        let (_, slot, weight) = uses[0];
+        let y = unsafe { out.range(slot * d + from, ROWS.min(d - from)) };
+        for (i, y) in y.iter_mut().enumerate() {
+            *y = weight * row(f.down, down, from + i, &act[e * w..][..w], &qa[e * blocks..][..blocks]);
+        }
+    });
 }
 
 /// Quantize activation rows of width `w` into `buf`. Widths that no quantized matrix accepts are skipped.
@@ -816,18 +919,21 @@ mod tests {
         let want = load(&path, 1).forward(&tokens, 0, true).unwrap();
         assert!(want.iter().all(|v| v.is_finite()));
 
-        let mut m = load(&path, 4);
-        // Shrink the cache to the minimum: 8 of 48 experts.
-        let cap = m.cache.largest() * 8;
-        m.cache.set_cap(cap);
-        let mut got = vec![];
-        for (i, t) in tokens.iter().enumerate() {
-            got = m.forward(&[*t], i, true).unwrap();
-            assert!(m.cache.used() <= cap);
-        }
-        assert!(m.cache.stats.misses > 48, "the small cache should have evicted");
-        for (a, b) in want.iter().zip(&got) {
-            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        // Room for 8 of 48 experts is the minimum; with 20 there is also loading ahead.
+        for room in [8, 20] {
+            let mut m = load(&path, 4);
+            let cap = m.cache.largest() * room;
+            m.cache.set_cap(cap);
+            let mut got = vec![];
+            for (i, t) in tokens.iter().enumerate() {
+                got = m.forward(&[*t], i, true).unwrap();
+                assert!(m.cache.used() <= cap);
+                assert_eq!(m.cache.pinned(), 0);
+            }
+            assert!(m.cache.stats.bytes_read > 48 * m.cache.largest() as u64, "should have evicted");
+            for (a, b) in want.iter().zip(&got) {
+                assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+            }
         }
         std::fs::remove_file(path).unwrap();
     }

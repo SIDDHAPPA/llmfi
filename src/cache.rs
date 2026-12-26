@@ -4,7 +4,7 @@
 //! with the lowest exponentially decayed use count. Plain LRU does poorly here because layers are
 //! visited in a fixed cycle, so the least recent entry is often the one needed next.
 
-use crate::buf::AlignedBuf;
+use crate::buf::{AlignedBuf, PAGE};
 use crate::gguf::{aligned_span, read_span};
 use anyhow::{anyhow, ensure, Result};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -46,6 +46,8 @@ pub struct ExpertCache {
     resident: Vec<usize>,
     score: Vec<f32>,
     touched: Vec<u64>,
+    /// See [`order`](Self::order).
+    rank: Vec<f64>,
     pinned: Vec<bool>,
     used: usize,
     cap: usize,
@@ -63,8 +65,10 @@ pub struct ExpertCache {
     pub stats: Stats,
 }
 
-fn span_total(p: &[Part; 3]) -> usize {
-    p.iter().map(|p| aligned_span(p.offset, p.bytes).1).sum()
+/// Room for an expert wherever its parts start in the file. Equal for experts of equal format, so
+/// that an evicted buffer usually fits the next expert.
+fn room(p: &[Part; 3]) -> usize {
+    p.iter().map(|p| p.bytes.next_multiple_of(PAGE) + PAGE).sum()
 }
 
 impl ExpertCache {
@@ -89,13 +93,14 @@ impl ExpertCache {
         }
         let n = parts.len();
         // No point in reserving more than all experts need.
-        let cap = cap.min(parts.iter().map(span_total).sum());
+        let cap = cap.min(parts.iter().map(room).sum());
         Self {
             parts,
             slots: (0..n).map(|_| None).collect(),
             resident: vec![],
             score: vec![0.0; n],
             touched: vec![0; n],
+            rank: vec![f64::NEG_INFINITY; n],
             pinned: vec![false; n],
             used: 0,
             cap,
@@ -112,7 +117,7 @@ impl ExpertCache {
     }
 
     pub fn largest(&self) -> usize {
-        self.parts.iter().map(span_total).max().unwrap_or(0)
+        self.parts.iter().map(room).max().unwrap_or(0)
     }
     /// How many experts can safely be pinned at the same time.
     pub fn window(&self) -> usize {
@@ -123,6 +128,10 @@ impl ExpertCache {
     }
     pub fn cap(&self) -> usize {
         self.cap
+    }
+    #[cfg(test)]
+    pub fn pinned(&self) -> usize {
+        self.pinned.iter().filter(|p| **p).count()
     }
     #[cfg(test)]
     pub fn set_cap(&mut self, cap: usize) {
@@ -141,11 +150,17 @@ impl ExpertCache {
         self.score[id] * (-((self.clock - self.touched[id]) as f32) / self.half_life).exp2()
     }
 
+    /// Orders experts by value. As all values decay alike, it only changes when an expert is used.
+    fn order(&self, id: usize) -> f64 {
+        self.score[id].log2() as f64 + self.touched[id] as f64 / self.half_life as f64
+    }
+
     /// Count uses, which decide what stays cached.
     pub fn touch(&mut self, ids: &[(usize, usize)]) {
         for &(id, uses) in ids {
             self.score[id] = self.value(id) + uses as f32;
             self.touched[id] = self.clock;
+            self.rank[id] = self.order(id);
         }
     }
 
@@ -154,7 +169,7 @@ impl ExpertCache {
     pub fn request(&mut self, ids: &[(usize, usize)]) -> Result<Vec<usize>> {
         self.touch(ids);
         self.load(ids.iter().map(|i| i.0))?;
-        Ok(ids.iter().map(|i| i.0).filter(|&id| self.pending[id] == 0).collect())
+        Ok(ids.iter().map(|i| i.0).filter(|&id| self.is_ready(id)).collect())
     }
 
     /// Pin experts and start loading the absent ones, without counting this as a use.
@@ -163,14 +178,29 @@ impl ExpertCache {
         if std::mem::take(&mut self.failed) {
             self.clear();
         }
-        ids.clone().for_each(|id| self.pinned[id] = true);
+        for id in ids.clone() {
+            self.pinned[id] = true;
+            if self.is_ready(id) {
+                self.stats.hits += 1;
+            } else {
+                self.stats.misses += 1;
+            }
+        }
+        self.start(ids)
+    }
+
+    /// Start loading experts that will probably be needed next. They stay pinned until released.
+    pub fn prefetch(&mut self, ids: &[usize]) -> Result<()> {
+        ids.iter().for_each(|&id| self.pinned[id] = true);
+        self.start(ids.iter().copied())
+    }
+
+    fn start(&mut self, ids: impl Iterator<Item = usize>) -> Result<()> {
         for id in ids {
             if self.slots[id].is_some() {
-                self.stats.hits += 1;
                 continue;
             }
-            self.stats.misses += 1;
-            let size = span_total(&self.parts[id]);
+            let size = room(&self.parts[id]);
             let mut spare = None;
             while self.used + size > self.cap - self.lent {
                 let old = self.evict()?;
@@ -200,9 +230,8 @@ impl ExpertCache {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
-    /// Give up `bytes` of the cache for other uses, or take them back with 0.
-    /// Nothing may be pinned or loading.
+    /// Give up `bytes` of the cache for other uses, instead of what was given up before.
+    /// Nothing may be pinned.
     pub fn lend(&mut self, bytes: usize) -> Result<()> {
         self.lent = bytes.min(self.cap);
         while self.used > self.cap - self.lent {
@@ -220,7 +249,6 @@ impl ExpertCache {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     /// After an error elsewhere: let outstanding reads end, then unpin everything.
     pub fn settle(&mut self) {
         while self.pending.iter().any(|&p| p != 0) {
@@ -236,8 +264,8 @@ impl ExpertCache {
             .resident
             .iter()
             .enumerate()
-            .filter(|(_, &id)| !self.pinned[id])
-            .map(|(i, &id)| (i, self.value(id)))
+            .filter(|(_, &id)| !self.pinned[id] && self.pending[id] == 0)
+            .map(|(i, &id)| (i, self.rank[id]))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .ok_or_else(|| anyhow!("expert cache too small"))?;
         let id = self.resident.swap_remove(i);
@@ -290,6 +318,10 @@ impl ExpertCache {
         ids.for_each(|id| self.pinned[id] = false);
     }
 
+    pub fn is_ready(&self, id: usize) -> bool {
+        self.slots[id].is_some() && self.pending[id] == 0
+    }
+
     /// Bytes of part `k` of an expert that `request` or `wait` reported as ready.
     pub fn part(&self, id: usize, k: usize) -> &[u8] {
         assert_eq!(self.pending[id], 0);
@@ -309,7 +341,6 @@ impl ExpertCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buf::PAGE;
     use std::os::fd::AsRawFd;
 
     #[test]

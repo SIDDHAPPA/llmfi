@@ -8,10 +8,12 @@ Measured on a MacBook with an Apple M5 and 24 GB of RAM, using Qwen3-30B-A3B-Ins
 
 | `--ram-gb` | Peak memory | Generation speed |
 |---|---|---|
-| 5 (default), short chat | 4.3–4.4 GB | 11–13 tokens/s |
-| 5, after a 3,700-token prompt | 4.86 GB | 6–8 tokens/s |
-| 3 | 2.39 GB | 7 tokens/s |
-| 2 | 1.40 GB | 7 tokens/s (12-token reply) |
+| 5 (default), short chat | 4.85 GB | 14 tokens/s |
+| 5, 400-token answer | 4.80 GB | 13–17 tokens/s |
+| 5, after a 3,700-token prompt | 4.87 GB | 9 tokens/s |
+| 3, short chat | 2.80 GB | 9–11 tokens/s |
+
+Expect less on a hot or busy machine: a 500-token answer right after several heavy runs averaged 9 tokens/s.
 
 Time to read a prompt before the first word, on the same Mac with `--ram-gb 5`:
 
@@ -25,12 +27,13 @@ messages in a chat only process the new text.
 
 ### 3-bit files for less RAM
 
-A Q3_K_M file is 14.7 GB instead of 18.6 GB, so less has to come from the SSD. Same prompt, 80 tokens, two runs each:
+A Q3_K_M file is 14.7 GB instead of 18.6 GB, so less has to come from the SSD. Same prompt, 80 tokens, two runs
+each, with pauses in between so that the laptop stays cool:
 
-| `--ram-gb` | 4-bit (Q4_K_M) | 3-bit (Q3_K_M) | Peak memory |
-|---|---|---|---|
-| 3 | 6.9–7.0 tokens/s | 8.3–8.5 tokens/s | 2.29 GB |
-| 5 | 10.3–11.0 tokens/s | 10.4–13.4 tokens/s | 4.29–4.36 GB |
+| `--ram-gb` | 4-bit (Q4_K_M) | 3-bit (Q3_K_M) |
+|---|---|---|
+| 3 | 8.8–11.2 tokens/s | 15.4–16.0 tokens/s |
+| 5 | not run with this prompt | 13.8–17.2 tokens/s |
 
 Answers get slightly worse with 3 bits, so prefer 4-bit unless RAM is very tight. To use it, replace `Q4_K_M` with
 `Q3_K_M` in the download link below. These numbers come from a Q3_K_M file converted locally from the 4-bit one with
@@ -41,10 +44,13 @@ Answers get slightly worse with 3 bits, so prefer 4-bit unless RAM is very tight
 A 4-bit 30B model is 18.6 GB, so it cannot all be in 5 GB of RAM. But this is a *Mixture-of-Experts* model:
 each layer has 128 "experts" and a token uses only 8 of them.
 
-- **In RAM:** attention, routers, output layer (0.8 GB) and the KV cache (0.4 GB).
+- **In RAM:** attention, routers and output layer (0.8 GB), and the KV cache, which grows with the conversation up to
+  0.4 GB.
 - **On SSD:** the 6,144 experts (17.6 GB), read straight from the GGUF file when a token needs them.
-- **Expert cache:** the rest of the budget (3.4 GB) keeps frequently used experts. In short chats about 70% of
-  lookups are served from it.
+- **Expert cache:** the rest of the budget (up to 3.8 GB) keeps recently and frequently used experts. In short chats
+  about 60–70% of lookups are served from it.
+- **Loading ahead:** while a layer computes, the experts that the next layer will probably need are already being read.
+  A wrong guess only costs time; the output is the same.
 
 Prompts of 32 tokens or more go to the GPU on Apple silicon, except with Q8_0 files. It should work
 from the M1 on, but only an M5 was tested. CPU and GPU share
