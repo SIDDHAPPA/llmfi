@@ -9,7 +9,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{stream, StreamExt};
@@ -103,18 +103,28 @@ pub fn serve(mut engine: Engine, cfg: Config) -> Result<()> {
         .route("/v1/completions", post(completions))
         .route("/stats", get(stats))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth))
+        .route("/", get(page))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .layer(DefaultBodyLimit::max(8 << 20))
         .with_state(app);
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
         let l = tokio::net::TcpListener::bind(cfg.addr).await.with_context(|| format!("cannot listen on {}", cfg.addr))?;
-        eprintln!("ready: http://{}/v1", l.local_addr()?);
+        let addr = l.local_addr()?;
+        eprintln!("ready: http://{addr}/v1");
+        eprintln!("chat in the browser: http://{addr}");
         tokio::select! {
             r = axum::serve(l, routes) => r?,
             _ = tokio::signal::ctrl_c() => {}
         }
         Ok(())
     })
+}
+
+/// The chat page. It holds no secrets, so it needs no key; its requests to the API do.
+async fn page() -> impl IntoResponse {
+    let policy = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; \
+                  base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    ([(header::CONTENT_SECURITY_POLICY, policy)], Html(include_str!("chat.html")))
 }
 
 struct ApiError(StatusCode, String);

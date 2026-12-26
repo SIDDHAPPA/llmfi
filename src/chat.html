@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llmfi chat</title>
+<style>
+:root { color-scheme: light dark; --line: light-dark(#d9dce1, #3a3e45); --soft: light-dark(#f1f3f5, #24272c);
+  --dim: light-dark(#5f6670, #a0a7b1); --accent: light-dark(#1a5fb4, #8ab8f5); --on: light-dark(#fff, #10151c) }
+* { box-sizing: border-box }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column; font: 16px/1.55 system-ui, sans-serif;
+  background: light-dark(#fff, #181a1e); color: light-dark(#1c1f23, #e6e8eb) }
+header, form, #log > * { width: 100%; max-width: 46rem; margin-inline: auto; padding-inline: 1rem }
+header { display: flex; align-items: center; gap: 1rem; padding-block: .7rem }
+header span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600 }
+main { flex: 1; overflow-y: auto; border-block: 1px solid var(--line) }
+#log { padding-block: 1rem }
+#log > * { margin-bottom: 1.2rem }
+.user { display: flex; justify-content: flex-end }
+.user > div { background: var(--soft); border-radius: 12px; padding: .5rem .9rem; max-width: 85%; white-space: pre-wrap }
+.user > div, .bot { overflow-wrap: anywhere }
+.bot p, .bot ul, .bot ol, .bot h4 { margin: 0 0 .7rem }
+.bot pre { background: var(--soft); border-radius: 8px; padding: .8rem; overflow-x: auto; font-size: .88rem; line-height: 1.45 }
+.bot code { font-family: ui-monospace, Menlo, monospace; overflow-wrap: normal }
+.bot :not(pre) > code { background: var(--soft); border-radius: 4px; padding: .1em .3em; font-size: .9em; overflow-wrap: anywhere }
+.bot details, .note, #hello { color: var(--dim) }
+.note { font-size: .85rem }
+form { display: flex; gap: .6rem; align-items: flex-end; padding-block: .8rem }
+textarea { flex: 1; min-width: 0; resize: none; max-height: 12rem; padding: .6rem .8rem }
+textarea, button { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 10px; background: transparent }
+button { padding: .6rem 1rem; cursor: pointer }
+#send { background: var(--accent); border-color: var(--accent); color: var(--on) }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+</style>
+</head>
+<body>
+<header><span id="model">llmfi</span><button id="new" type="button">New chat</button></header>
+<main id="scroll"><div id="log" aria-live="polite" aria-busy="false"></div></main>
+<form id="form">
+  <textarea id="input" rows="1" aria-label="Message" placeholder="Write a message" autofocus></textarea>
+  <button id="send">Send</button>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+const [log, input, send, scroll] = ["log", "input", "send", "scroll"].map($);
+// Kept until this tab is closed.
+const store = {
+  get(k, or) { try { return JSON.parse(sessionStorage.getItem(k)) ?? or } catch { return or } },
+  set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)) } catch {} },
+};
+let chat = store.get("chat", []), used = store.get("used", 0), context = 4096, running = null;
+
+const el = (tag, text, cls) => {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+};
+
+// A small part of Markdown. Text is only ever added as text, never as HTML.
+function inline(parent, text) {
+  for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/)) {
+    if (/^`.+`$/.test(part)) parent.append(el("code", part.slice(1, -1)));
+    else if (/^\*\*.+\*\*$/.test(part)) parent.append(el("strong", part.slice(2, -2)));
+    else parent.append(part);
+  }
+  return parent;
+}
+function render(box, text) {
+  box.replaceChildren();
+  const think = text.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
+  if (think) {
+    text = text.slice(think[0].length);
+    if (think[1].trim()) {
+      const d = el("details");
+      d.append(el("summary", "Thinking"), think[1].trim());
+      box.append(d);
+    }
+  }
+  let code = null, list = null, para = null;
+  for (const line of text.split("\n")) {
+    let m;
+    if (/^\s*```/.test(line)) {
+      if (code) code = null;
+      else { const pre = el("pre"); code = el("code"); pre.append(code); box.append(pre) }
+      list = para = null;
+    } else if (code) code.append(line + "\n");
+    else if (!line.trim()) para = null;
+    else if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) { box.append(el("hr")); list = para = null }
+    else if (m = line.match(/^#{1,6}\s+(.*)/)) { box.append(inline(el("h4"), m[1])); list = para = null }
+    else if (m = line.match(/^\s*(?:[-*]|(\d+)\.)\s+(.*)/)) {
+      const tag = m[1] ? "OL" : "UL";
+      if (list?.tagName != tag) { list = el(tag); if (m[1]) list.start = m[1]; box.append(list) }
+      list.append(inline(el("li"), m[2]));
+      para = null;
+    } else {
+      if (para) para.append(el("br"));
+      else { para = el("p"); box.append(para) }
+      inline(para, line);
+      list = null;
+    }
+  }
+}
+
+const atEnd = () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
+const toEnd = () => scroll.scrollTop = scroll.scrollHeight;
+function add(role, text) {
+  $("hello")?.remove();
+  const row = el("div", "", role == "user" ? "user" : "bot");
+  if (role == "user") row.append(el("div", text)); else render(row, text);
+  log.append(row);
+  return row;
+}
+function show() {
+  log.replaceChildren();
+  chat.forEach(m => add(m.role, m.content));
+  if (!chat.length) { const p = el("p", "Ask anything. The model runs on this computer's llmfi server."); p.id = "hello"; log.append(p) }
+  toEnd();
+}
+const save = () => { store.set("chat", chat); store.set("used", used) };
+
+async function api(path, body, signal) {
+  for (;;) {
+    const key = store.get("key", "");
+    const r = await fetch(path, { method: body ? "POST" : "GET", signal, body: body && JSON.stringify(body),
+      headers: { "Content-Type": "application/json", ...(key && { Authorization: "Bearer " + key }) } });
+    if (r.ok) return r;
+    if (r.status == 401) {
+      const k = prompt("This server needs its API key:");
+      if (k) { store.set("key", k.trim()); continue }
+    }
+    const e = await r.json().catch(() => null);
+    throw Object.assign(Error(e?.error?.message || "The server answered with error " + r.status), { status: r.status });
+  }
+}
+
+async function answer(row, note, signal) {
+  const mine = chat; // "New chat" replaces it.
+  // Leave room for an answer. Dropping half at once keeps the next prompts fast, because the
+  // server only has to read what is new as long as the start stays the same.
+  const forget = () => { chat.splice(0, Math.max(2, chat.length >> 2 << 1)); used = 0; note.dataset.cut = "Forgot the oldest messages to make room. " };
+  if (used > context * .75 && chat.length > 2) forget();
+  const strip = m => ({ role: m.role, content: m.content.replace(/^\s*<think>[\s\S]*?(<\/think>\s*|$)/, "") });
+  let r;
+  while (!r) {
+    try {
+      r = await api("/v1/chat/completions", { messages: chat.map(strip), stream: true, stream_options: { include_usage: true } }, signal);
+    } catch (e) {
+      if (e.status != 400 || !/context/.test(e.message)) throw e;
+      if (chat.length < 3) throw Error("This message is too long for the model.");
+      forget();
+    }
+  }
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "", text = "", start = 0, finish = "", done = false;
+  try {
+    while (!done) {
+      const next = await reader.read();
+      if (next.done) throw Error("The connection was lost.");
+      const lines = (buf + next.value).split("\n");
+      buf = lines.pop();
+      for (const l of lines) {
+        if (!l.startsWith("data:")) continue;
+        const d = l.slice(5).trim();
+        if (d == "[DONE]") { done = true; break }
+        const j = JSON.parse(d);
+        if (j.error) throw Error(j.error.message);
+        const c = j.choices[0];
+        if (c?.delta?.content) { start ||= performance.now(); text += c.delta.content; note.textContent = "" }
+        if (c?.finish_reason) finish = c.finish_reason;
+        if (j.usage) {
+          used = j.usage.total_tokens;
+          const n = j.usage.completion_tokens, s = (performance.now() - start) / 1000;
+          if (n > 1 && start) note.textContent = `${n} tokens, ${((n - 1) / s).toFixed(1)} per second. `;
+        }
+      }
+      const follow = atEnd();
+      render(row, text);
+      if (follow) toEnd();
+    }
+    if (finish == "length") note.textContent += "Stopped because the context is full. ";
+  } finally {
+    if (text) mine.push({ role: "assistant", content: text });
+  }
+}
+
+async function ask(text) {
+  chat.push({ role: "user", content: text });
+  const asked = add("user", text), row = add("assistant", ""), note = el("p", "Reading your message…", "note"), me = running = new AbortController();
+  log.append(note);
+  toEnd();
+  send.textContent = "Stop";
+  log.ariaBusy = "true";
+  try {
+    await answer(row, note, me.signal);
+  } catch (e) {
+    note.textContent = e.name == "AbortError" ? "Stopped. "
+      : e instanceof TypeError ? "Cannot reach the server. Is llmfi running?" : e.message;
+  }
+  if (running != me) return; // A new chat was started meanwhile.
+  if (chat.at(-1)?.role == "user") {
+    // Nothing was answered, so give the message back.
+    chat.pop();
+    asked.remove();
+    row.remove();
+    if (!input.value) { input.value = text; grow() }
+  }
+  note.textContent = (note.dataset.cut || "") + note.textContent;
+  if (atEnd()) toEnd();
+  running = null;
+  send.textContent = "Send";
+  log.ariaBusy = "false";
+  save();
+}
+
+const grow = () => { input.style.height = "auto"; input.style.height = input.scrollHeight + 2 + "px" };
+input.oninput = grow;
+input.onkeydown = e => {
+  if (e.key == "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!running) $("form").requestSubmit() }
+};
+$("form").onsubmit = e => {
+  e.preventDefault();
+  if (running) return running.abort();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  grow();
+  ask(text);
+};
+$("new").onclick = () => {
+  running?.abort();
+  running = null;
+  chat = [];
+  used = 0;
+  send.textContent = "Send";
+  log.ariaBusy = "false";
+  save();
+  show();
+  input.focus();
+};
+
+show();
+(async () => {
+  try {
+    $("model").textContent = (await (await api("/v1/models")).json()).data[0].id;
+    context = (await (await api("/stats")).json()).engine.context || context;
+  } catch {}
+})();
+</script>
+</body>
+</html>

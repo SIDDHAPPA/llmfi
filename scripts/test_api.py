@@ -46,6 +46,9 @@ try:
             time.sleep(0.1)
     C = "/v1/chat/completions"
     check("models", call("/v1/models")[1]["data"][0]["object"] == "model")
+    with urllib.request.urlopen(BASE + "/") as p:
+        check("chat page needs no key and has no secrets", p.headers.get_content_type() == "text/html"
+              and "connect-src 'self'" in p.headers["Content-Security-Policy"] and KEY not in p.read().decode())
     check("wrong key is 401", call("/v1/models", key="nope")[0] == 401)
     s, r = call(C, user("Reply with the word hello.", max_tokens=24))
     text = r["choices"][0]["message"]["content"]

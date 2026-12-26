@@ -109,6 +109,14 @@ curl -L -C - -o models/qwen3-30b.gguf https://huggingface.co/unsloth/Qwen3-30B-A
 ./target/release/llmfi run -m models/qwen3-30b.gguf "Why is the sky blue?"
 ```
 
+### Chat in the browser
+
+While the server runs, open <http://127.0.0.1:8080>. The page is built in, so there is nothing else to install. Enter
+sends, Shift+Enter starts a new line. The chat is kept until you close the tab. When it gets too long for the model,
+the oldest messages are forgotten. If the server has an API key, the page asks for it.
+
+### Call it from a program
+
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"messages": [{"role": "user", "content": "Write a haiku about rain"}], "max_tokens": 100}'
@@ -126,6 +134,7 @@ for chunk in client.chat.completions.create(model="local", stream=True,
 
 | Endpoint | |
 |---|---|
+| `GET /` | Chat page; needs no key itself |
 | `POST /v1/chat/completions` | Chat, with or without `stream` |
 | `POST /v1/completions` | Raw text completion |
 | `GET /v1/models` | Model name |
