@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """End-to-end API test: starts the server on a spare port, checks behaviour and memory, stops it.
 
-usage: test_api.py model.gguf [--ram-gb 5]
+usage: test_api.py model.gguf [--ram-gb 5] [--fast]
 """
 import argparse, json, subprocess, threading, time, urllib.error, urllib.request
 
 a = argparse.ArgumentParser()
 a.add_argument("model")
 a.add_argument("--ram-gb", default="5")
+a.add_argument("--fast", action="store_true", help="test fast mode, where repeated answers may differ")
 a = a.parse_args()
 BASE, KEY = "http://127.0.0.1:18182", "test-key"
 
@@ -34,7 +35,7 @@ def check(name, ok, detail=""):
 
 results = []
 srv = subprocess.Popen(["target/release/llmfi", "serve", "-m", a.model, "--ram-gb", a.ram_gb,
-                        "--addr", BASE[7:], "--api-key", KEY])
+                        "--addr", BASE[7:], "--api-key", KEY] + ["--fast"] * a.fast)
 try:
     for _ in range(300):
         try:
@@ -50,14 +51,14 @@ try:
     text = r["choices"][0]["message"]["content"]
     check("chat", s == 200 and text and r["usage"]["completion_tokens"] <= 24, repr(text[:60]))
     s, again = call(C, user("Reply with the word hello.", max_tokens=24))
-    check("repeat is identical and reuses the prompt", again["choices"] == r["choices"]
+    check("repeat is identical and reuses the prompt", (a.fast or again["choices"] == r["choices"])
           and again["usage"]["prompt_tokens_details"]["cached_tokens"] > 0)
     s, sse = call(C, user("Reply with the word hello.", max_tokens=24, stream=True,
                           stream_options={"include_usage": True}), raw=True)
     ev = [l[6:] for l in sse.splitlines() if l.startswith("data: ")]
     ch = [json.loads(e) for e in ev[:-1]]
     joined = "".join(c["choices"][0]["delta"].get("content", "") for c in ch if c["choices"])
-    check("stream matches", ev[-1] == "[DONE]" and joined == text and ch[-1]["usage"] == again["usage"])
+    check("stream matches", ev[-1] == "[DONE]" and (joined == text or a.fast and joined) and (a.fast or ch[-1]["usage"] == again["usage"]))
     s, r = call("/v1/completions", {"prompt": "1, 2, 3, 4, 5,", "max_tokens": 12, "temperature": 0, "stop": ["8"]})
     check("completion with stop", r["choices"][0]["text"].strip() == "6, 7,", repr(r["choices"][0]["text"]))
     for name, path, body in [

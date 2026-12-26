@@ -30,6 +30,8 @@ pub struct Options {
     pub threads: usize,
     pub io_threads: usize,
     pub half_life: f32,
+    /// While generating, leave out experts that are not in RAM and weigh less than this.
+    pub skip_below: f32,
     /// Process prompts on the GPU where supported.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub gpu: bool,
@@ -118,6 +120,8 @@ pub struct Model {
     cpu_batch: usize,
     /// Experts loaded ahead for the coming layer.
     ahead: Vec<usize>,
+    skip_below: f32,
+    pub skipped: u64,
     /// RAM that is free even with the expert cache at its largest.
     spare: usize,
     /// Bytes of the KV cache that have ever been written.
@@ -287,6 +291,8 @@ impl Model {
             moe_out: AlignedBuf::new(batch * s.experts_used * dim * 4)?,
             cpu_batch: batch,
             ahead: vec![],
+            skip_below: opt.skip_below,
+            skipped: 0,
             spare,
             kv_used: 0,
             qbuf: vec![],
@@ -490,7 +496,25 @@ impl Model {
         let mut order: Vec<usize> = (0..experts).collect();
         order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
         // Lower ranks are often wrong, and a wrong guess costs SSD time.
-        order[..(used * 5).div_ceil(8)].iter().map(|e| l * experts + e).collect()
+        let mut w: Vec<f32> = order[..used].iter().map(|&e| logits[e]).collect();
+        softmax(&mut w);
+        let sure = (used * 5).div_ceil(8);
+        order[..sure].iter().zip(w).filter(|(_, w)| *w >= self.skip_below).map(|(e, _)| l * experts + e).collect()
+    }
+
+    /// Drop experts that would have to be read from the SSD although they matter little for this token.
+    /// What is cached depends on earlier requests, so answers can differ between runs.
+    fn skip_light(&mut self, l: usize, uses: &mut [Vec<(usize, usize, f32)>]) {
+        let (d, experts) = (self.s.dim, self.s.experts);
+        let top = uses.iter().flatten().fold(0.0, |m: f32, u| m.max(u.2));
+        for (e, u) in uses.iter_mut().enumerate() {
+            let Some(&(_, slot, w)) = u.first() else { continue };
+            if w < self.skip_below && w < top && !self.cache.has(l * experts + e) {
+                u.clear();
+                self.moe_out.as_f32_mut()[slot * d..(slot + 1) * d].fill(0.0);
+                self.skipped += 1;
+            }
+        }
     }
 
     fn moe(&mut self, l: usize, h: &[f32], x: &mut [f32], n: usize) -> Result<()> {
@@ -498,7 +522,10 @@ impl Model {
         let Ffn::Moe { router } = &self.layers[l].ffn else { unreachable!() };
         let logits = matmul(&mut self.pool, &mut self.qbuf, router, h);
 
-        let uses = route(&logits, experts, used);
+        let mut uses = route(&logits, experts, used);
+        if n == 1 && self.skip_below > 0.0 {
+            self.skip_light(l, &mut uses);
+        }
         let wanted: Vec<(usize, usize)> =
             (0..experts).filter(|&e| !uses[e].is_empty()).map(|e| (l * experts + e, uses[e].len())).collect();
 
@@ -903,7 +930,7 @@ mod tests {
     }
 
     fn load_with(path: &Path, threads: usize, gpu: bool) -> Model {
-        let opt = Options { ram_bytes: 400 << 20, ctx: 128, threads, io_threads: 3, half_life: 16.0, gpu };
+        let opt = Options { ram_bytes: 400 << 20, ctx: 128, threads, io_threads: 3, half_life: 16.0, skip_below: 0.0, gpu };
         Model::load(Gguf::open(path).unwrap(), &opt).unwrap()
     }
 
@@ -938,6 +965,33 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn fast_mode_skips_light_experts_only_while_generating() {
+        let path = temp("fast");
+        tiny(&path);
+        let tokens: Vec<u32> = (0..60).map(|i| (i * 13 + 5) % 64).collect();
+        let run = |skip_below: f32| {
+            let mut m = load(&path, 4);
+            m.skip_below = skip_below;
+            m.cache.set_cap(m.cache.largest() * 20);
+            let prompt = m.forward(&tokens[..30], 0, true).unwrap();
+            assert_eq!(m.skipped, 0, "prompts are read exactly");
+            let mut last = vec![];
+            for i in 30..60 {
+                last = m.forward(&tokens[i..=i], i, true).unwrap();
+                assert_eq!(m.cache.pinned(), 0);
+            }
+            assert!(last.iter().all(|v| v.is_finite()));
+            (prompt, last, m.skipped, m.cache.stats.bytes_read)
+        };
+        let (exact, fast) = (run(0.0), run(1.0));
+        assert_eq!(exact.0, fast.0);
+        assert_eq!(exact.2, 0);
+        assert!(fast.2 > 0 && fast.3 < exact.3, "should have skipped and read less");
+        assert_ne!(exact.1, fast.1);
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A long prompt in several batches, then single tokens on the CPU that read the GPU's KV cache.
     #[cfg(target_os = "macos")]
     #[test]
@@ -968,7 +1022,7 @@ mod tests {
     fn too_small_a_budget_is_refused() {
         let path = temp("small");
         tiny(&path);
-        let opt = Options { ram_bytes: 1 << 20, ctx: 128, threads: 1, io_threads: 1, half_life: 16.0, gpu: false };
+        let opt = Options { ram_bytes: 1 << 20, ctx: 128, threads: 1, io_threads: 1, half_life: 16.0, skip_below: 0.0, gpu: false };
         assert!(Model::load(Gguf::open(&path).unwrap(), &opt).is_err());
         std::fs::remove_file(path).unwrap();
     }

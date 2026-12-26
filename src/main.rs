@@ -46,6 +46,10 @@ struct ModelArgs {
     /// Tokens after which a past use of an expert counts half
     #[arg(long, default_value_t = 8.0)]
     half_life: f32,
+    /// Write faster but less exactly: skip experts that are not in RAM and that the router gives
+    /// less than WEIGHT (0.1 if left out). Use = to set it, as in --fast=0.05
+    #[arg(long, value_name = "WEIGHT", num_args = 0..=1, require_equals = true, default_missing_value = "0.1", default_value = "0", hide_default_value = true)]
+    fast: f32,
     /// Process prompts on the CPU too
     #[arg(long)]
     no_gpu: bool,
@@ -85,11 +89,19 @@ enum Cmd {
         /// Raw prompts, processed one after another
         prompts: Vec<String>,
     },
+    /// Read a text token by token and print, for each, how unexpected it was (negative log-probability)
+    /// and which token was expected most (used by scripts/quality.py)
+    Score {
+        #[command(flatten)]
+        m: ModelArgs,
+        file: PathBuf,
+    },
 }
 
 fn load(a: &ModelArgs) -> Result<Engine> {
     ensure!(a.ram_gb.is_finite() && a.ram_gb > 0.0, "--ram-gb must be positive");
     ensure!(a.half_life > 0.0, "--half-life must be positive");
+    ensure!((0.0..=1.0).contains(&a.fast), "--fast takes a weight between 0 and 1");
     let mut g = gguf::Gguf::open(&a.model)?;
     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
     g.meta.retain(|k, _| !k.starts_with("tokenizer."));
@@ -99,6 +111,7 @@ fn load(a: &ModelArgs) -> Result<Engine> {
         threads: a.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
         io_threads: a.io_threads,
         half_life: a.half_life,
+        skip_below: a.fast,
         gpu: !a.no_gpu && !cfg!(feature = "exact"),
     };
     let model = Model::load(g, &opt)?;
@@ -144,9 +157,9 @@ fn main() -> Result<()> {
             println!();
             let (now, peak) = mem::usage();
             eprintln!(
-                "prompt {} tokens in {:.2}s | {} tokens at {:.1} tok/s | expert hits {:.0}% | read {:.1} GB | memory {:.2} GB, peak {:.2} GB",
+                "prompt {} tokens in {:.2}s | {} tokens at {:.1} tok/s | expert hits {:.0}%, skipped {:.0}% | read {:.1} GB | memory {:.2} GB, peak {:.2} GB",
                 t.prompt_tokens, t.prompt_seconds, t.completion_tokens, t.tokens_per_second,
-                t.expert_hit_rate * 100.0, t.gb_read, now as f64 / 1e9, peak as f64 / 1e9
+                t.expert_hit_rate * 100.0, t.experts_skipped * 100.0, t.gb_read, now as f64 / 1e9, peak as f64 / 1e9
             );
             Ok(())
         }
@@ -163,6 +176,22 @@ fn main() -> Result<()> {
                 let top: Vec<_> = top[..10].iter().map(|&i| (i, l[i] - norm)).collect();
                 println!("{}", serde_json::json!({"tokens": ids, "top": top}));
             }
+            Ok(())
+        }
+        Cmd::Score { m, file } => {
+            let mut e = load(&m)?;
+            let mut ids = vec![];
+            e.tok.encode_with_special(&std::fs::read_to_string(file)?, &mut ids);
+            ids.truncate(e.model.ctx());
+            const START: usize = 32;
+            for n in START..ids.len() {
+                let Some((l, _)) = e.prompt(&ids[..n], &|| true)? else { continue };
+                let max = l.iter().copied().fold(f32::MIN, f32::max);
+                let norm = max + l.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
+                println!("{} {}", norm - l[ids[n] as usize], l.iter().position(|v| *v == max).unwrap_or(0));
+            }
+            let s = e.model.cache.stats;
+            eprintln!("skipped {} of {} experts", e.model.skipped, e.model.skipped + s.hits + s.misses);
             Ok(())
         }
     }

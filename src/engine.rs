@@ -29,6 +29,8 @@ pub struct Timing {
     pub generation_seconds: f64,
     pub tokens_per_second: f64,
     pub expert_hit_rate: f64,
+    /// Share of expert uses left out by `--fast`.
+    pub experts_skipped: f64,
     pub gb_read: f64,
 }
 
@@ -84,7 +86,7 @@ impl Engine {
         alive: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(Finish, Timing)> {
-        let before = self.model.cache.stats;
+        let (before, skipped) = (self.model.cache.stats, self.model.skipped);
         let start = Instant::now();
         let mut t = Timing { prompt_tokens: prompt.len(), ..Default::default() };
         let Some((mut logits, same)) = self.prompt(prompt, alive)? else { return Ok((Finish::Cancelled, t)) };
@@ -127,6 +129,8 @@ impl Engine {
         let s = self.model.cache.stats;
         let (h, m) = (s.hits - before.hits, s.misses - before.misses);
         t.expert_hit_rate = h as f64 / (h + m).max(1) as f64;
+        let left_out = self.model.skipped - skipped;
+        t.experts_skipped = left_out as f64 / (h + m + left_out).max(1) as f64;
         t.gb_read = (s.bytes_read - before.bytes_read) as f64 / 1e9;
         Ok((finish, t))
     }

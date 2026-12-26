@@ -318,6 +318,11 @@ impl ExpertCache {
         ids.for_each(|id| self.pinned[id] = false);
     }
 
+    /// In memory or being loaded.
+    pub fn has(&self, id: usize) -> bool {
+        self.slots[id].is_some()
+    }
+
     pub fn is_ready(&self, id: usize) -> bool {
         self.slots[id].is_some() && self.pending[id] == 0
     }

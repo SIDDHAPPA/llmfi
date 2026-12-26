@@ -39,6 +39,31 @@ Answers get slightly worse with 3 bits, so prefer 4-bit unless RAM is very tight
 `Q3_K_M` in the download link below. These numbers come from a Q3_K_M file converted locally from the 4-bit one with
 `llama-quantize`; the published file has the same size but was not run.
 
+### Fast mode
+
+`--fast` writes about 1.3–1.6 times faster, but no longer exactly what the model would say. While writing, it skips
+experts that are not in RAM and that the router gives a weight below 0.1. It is off by default. 4-bit file, two runs each:
+
+| `--ram-gb` | Answer | Exact | `--fast` |
+|---|---|---|---|
+| 5 | 80 tokens | 12–14 tokens/s | 16–22 tokens/s |
+| 5 | 250 tokens | 13–16 tokens/s | 17–21 tokens/s |
+| 3 | 80 tokens | 10 tokens/s | 16 tokens/s |
+| 3 | 250 tokens | 11 tokens/s | 14–15 tokens/s |
+
+The cost, measured by reading two short texts (731 tokens of English, 427 of Python) and comparing with the exact
+4-bit model. Perplexity says how surprised the model is by the real text, so lower is better:
+
+| | Perplexity | Same most likely token |
+|---|---|---|
+| `--fast`, 5 GB | +2 to +5% | 94–96% |
+| `--fast`, 3 GB | +5 to +6% | 92–95% |
+| 3-bit file, exact | +2 to +11% | 90–93% |
+
+That is a small sample; measure your own texts with `scripts/quality.py`. `--fast=0.05` skips less and `--fast=0.125`
+more. What is skipped depends on what is cached, so the same question can get a different answer after other requests,
+even at temperature 0. Prompts are read exactly, except when only one token of the prompt is new.
+
 ## How it fits
 
 A 4-bit 30B model is 18.6 GB, so it cannot all be in 5 GB of RAM. But this is a *Mixture-of-Experts* model:
@@ -118,6 +143,7 @@ Supported parameters: `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `st
 | `--ctx` | 4096 | Context length. Every 1,000 tokens cost about 0.1 GB |
 | `--addr` | 127.0.0.1:8080 | Use `0.0.0.0:8080` to accept other machines |
 | `--api-key` | none | Require `Authorization: Bearer <key>`; also read from `LLMFI_API_KEY` |
+| `--fast` | off | Write faster but less exactly, see [fast mode](#fast-mode) |
 | `--threads` | all cores | |
 | `--no-gpu` | off | Read prompts on the CPU too |
 
