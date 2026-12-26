@@ -1,6 +1,6 @@
 //! Text generation: prompt-prefix reuse, sampling, stop handling and UTF-8 safe streaming.
 
-use crate::model::{Model, BATCH};
+use crate::model::Model;
 use crate::tokenizer::Tokenizer;
 use anyhow::{ensure, Result};
 use std::collections::HashMap;
@@ -65,7 +65,7 @@ impl Engine {
         let same = self.cached.iter().zip(&prompt[..prompt.len() - 1]).take_while(|(a, b)| a == b).count();
         self.cached.truncate(same);
         let mut logits = vec![];
-        let chunks = prompt[same..].chunks(BATCH);
+        let chunks = prompt[same..].chunks(self.model.max_batch());
         let last = chunks.len() - 1;
         for (i, c) in chunks.enumerate() {
             if !alive() {

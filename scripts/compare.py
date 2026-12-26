@@ -12,6 +12,8 @@ PROMPTS = [
     "नमस्ते, आप कैसे हैं? ಕನ್ನಡ 你好，世界 🙂 naïve Ünïcode",
     "<|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n",
     "Once upon a time, " + "the quick brown fox jumps over the lazy dog, and " * 70 + "then the",
+    # Long and varied: exercises the GPU path and most experts.
+    open("src/cache.rs").read()[:7000] + "\n// In short, this file",
 ]
 PORT = 18181
 

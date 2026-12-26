@@ -46,6 +46,9 @@ struct ModelArgs {
     /// Tokens after which a past use of an expert counts half
     #[arg(long, default_value_t = 64.0)]
     half_life: f32,
+    /// Process prompts on the CPU too
+    #[arg(long)]
+    no_gpu: bool,
 }
 
 #[derive(Subcommand)]
@@ -96,6 +99,7 @@ fn load(a: &ModelArgs) -> Result<Engine> {
         threads: a.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
         io_threads: a.io_threads,
         half_life: a.half_life,
+        gpu: !a.no_gpu && !cfg!(feature = "exact"),
     };
     let model = Model::load(g, &opt)?;
     ensure!(tok.vocab() <= model.vocab, "tokenizer is larger than the embedding table");
@@ -106,6 +110,7 @@ fn load(a: &ModelArgs) -> Result<Engine> {
         model.parameters as f64 / 1e9,
         gb(p.limit), gb(p.weights), gb(p.kv_cache), gb(p.scratch + p.reserve), gb(p.expert_cache), gb(p.experts_on_disk)
     );
+    eprintln!("prompts run on the {}", if model.uses_gpu() { "GPU" } else { "CPU" });
     Ok(Engine::new(model, tok))
 }
 

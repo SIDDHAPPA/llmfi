@@ -46,6 +46,16 @@ impl AlignedBuf {
     pub fn as_u16_mut(&mut self) -> &mut [u16] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u16, self.len / 2) }
     }
+    #[cfg(target_os = "macos")]
+    pub fn as_u32_mut(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u32, self.len / 4) }
+    }
+    pub fn as_f32(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const f32, self.len / 4) }
+    }
+    pub fn as_f32_mut(&mut self) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, self.len / 4) }
+    }
 }
 
 impl Drop for AlignedBuf {

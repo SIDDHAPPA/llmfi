@@ -1,19 +1,40 @@
 # llmfi
 
 Run a **30-billion-parameter LLM in under 5 GB of RAM** and call it through an OpenAI-compatible API.
-Written in Rust, CPU only, no Python or GPU needed at run time.
+Written in Rust, no Python needed at run time. On Apple silicon the GPU reads long prompts; everything else runs on
+the CPU, and so does all of it on other machines.
 
 Measured on a MacBook with an Apple M5 and 24 GB of RAM, using Qwen3-30B-A3B-Instruct-2507 (Q4_K_M, 18.6 GB file):
 
 | `--ram-gb` | Peak memory | Generation speed |
 |---|---|---|
 | 5 (default), short chat | 4.3–4.4 GB | 11–13 tokens/s |
-| 5, context full (4,000 tokens) | 4.87 GB | 5–6 tokens/s |
+| 5, after a 3,700-token prompt | 4.86 GB | 6–8 tokens/s |
 | 3 | 2.39 GB | 7 tokens/s |
 | 2 | 1.40 GB | 7 tokens/s (12-token reply) |
 
-Long prompts are the slow part: 1,500 tokens take about 20 s and 3,900 tokens about 85 s before the first
-word. Follow-up messages in a chat only process the new text.
+Time to read a prompt before the first word, on the same Mac with `--ram-gb 5`:
+
+| Prompt | CPU (`--no-gpu`) | GPU (default) |
+|---|---|---|
+| 1,761 tokens | 28.5 s | 5–7 s |
+| 3,676 tokens | 79 s | 11–15 s |
+
+The GPU slows down when the laptop is hot, hence the ranges. With `--ram-gb 3` the times are about the same. Follow-up
+messages in a chat only process the new text.
+
+### 3-bit files for less RAM
+
+A Q3_K_M file is 14.7 GB instead of 18.6 GB, so less has to come from the SSD. Same prompt, 80 tokens, two runs each:
+
+| `--ram-gb` | 4-bit (Q4_K_M) | 3-bit (Q3_K_M) | Peak memory |
+|---|---|---|---|
+| 3 | 6.9–7.0 tokens/s | 8.3–8.5 tokens/s | 2.29 GB |
+| 5 | 10.3–11.0 tokens/s | 10.4–13.4 tokens/s | 4.29–4.36 GB |
+
+Answers get slightly worse with 3 bits, so prefer 4-bit unless RAM is very tight. To use it, replace `Q4_K_M` with
+`Q3_K_M` in the download link below. These numbers come from a Q3_K_M file converted locally from the 4-bit one with
+`llama-quantize`; the published file has the same size but was not run.
 
 ## How it fits
 
@@ -24,6 +45,12 @@ each layer has 128 "experts" and a token uses only 8 of them.
 - **On SSD:** the 6,144 experts (17.6 GB), read straight from the GGUF file when a token needs them.
 - **Expert cache:** the rest of the budget (3.4 GB) keeps frequently used experts. In short chats about 70% of
   lookups are served from it.
+
+Prompts of 32 tokens or more go to the GPU on Apple silicon, except with Q8_0 files. It should work
+from the M1 on, but only an M5 was tested. CPU and GPU share
+memory, so experts are used where the SSD read put them. Up to 4,096 tokens are processed in one pass, which reads each
+expert once, and the next layer's experts load while the current layer is computed. The working memory for this
+(up to 0.4 GB) is borrowed from the expert cache and returned afterwards.
 
 The limit covers the whole process and is planned before anything loads; if it cannot be met, llmfi refuses to
 start. Reads bypass the operating system's file cache, so RAM is not used up behind the scenes.
@@ -86,6 +113,7 @@ Supported parameters: `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `st
 | `--addr` | 127.0.0.1:8080 | Use `0.0.0.0:8080` to accept other machines |
 | `--api-key` | none | Require `Authorization: Bearer <key>`; also read from `LLMFI_API_KEY` |
 | `--threads` | all cores | |
+| `--no-gpu` | off | Read prompts on the CPU too |
 
 Set an API key before listening on anything but 127.0.0.1. The server speaks plain HTTP, so put a TLS proxy in
 front of it on an untrusted network. Requests are answered one at a time; up to 32 wait in a queue.
@@ -93,9 +121,10 @@ front of it on an untrusted network. Requests are answered one at a time; up to 
 ## Supported models
 
 GGUF files with architecture `qwen3moe` (Qwen3-30B-A3B, including Instruct-2507 and Coder) or `qwen3` (dense, must
-fit in RAM), quantized as Q4_K_M, Q4_K_S, Q6_K or Q8_0. Only the two files used below have actually been run.
+fit in RAM), quantized with Q3_K, Q4_K, Q5_K, Q6_K or Q8_0 tensors. Only Q4_K_M and Q3_K_M files of
+Qwen3-30B-A3B-Instruct-2507 and Qwen3-0.6B have actually been run.
 
-The dot-product kernels are hand-optimized for ARM. x86 uses portable code: correct, but slower and not benchmarked.
+The dot-product kernels are hand-optimized for ARM, except Q5_K and Q8_0. x86 uses portable code: correct, but slower and not benchmarked.
 
 ## Checks
 
@@ -105,7 +134,7 @@ python3 scripts/test_api.py  models/x.gguf    # API behaviour and peak memory
 python3 scripts/compare.py   models/x.gguf    # against llama.cpp (needs llama-server)
 ```
 
-Token ids match llama.cpp on all six test prompts. So does the most likely next token, except for one prompt on
-the 30B model where two candidates are practically tied and rounding decides. With activations kept in floating point on both sides, log-probabilities agree within 0.07
+For both formats, token ids match llama.cpp on all seven test prompts. So does the most likely next token, except for one prompt on
+the 4-bit 30B model where two candidates are practically tied and rounding decides. With activations kept in floating point on both sides, log-probabilities agree within 0.07
 (`scripts/spread.py`, 0.6B model). In normal use, 8-bit rounding shifts them by up to about 0.9, similar to the spread between
 llama.cpp's own backends.

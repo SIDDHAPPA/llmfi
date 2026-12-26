@@ -11,11 +11,15 @@ use half::f16;
 pub enum Kind {
     F32,
     Q8_0,
+    Q3K,
     Q4K,
+    Q5K,
     Q6K,
 }
 
+const Q3K_BYTES: usize = 110; // high bits:[u8;32], low 2 bits:[u8;64], scales:[u8;12], d:f16
 const Q4K_BYTES: usize = 144; // d:f16, dmin:f16, scales:[u8;12], qs:[u8;128]
+const Q5K_BYTES: usize = 176; // d:f16, dmin:f16, scales:[u8;12], high bits:[u8;32], low 4 bits:[u8;128]
 const Q6K_BYTES: usize = 210; // ql:[u8;128], qh:[u8;64], scales:[i8;16], d:f16
 const Q80_BYTES: usize = 34; // d:f16, qs:[i8;32]
 
@@ -24,9 +28,11 @@ impl Kind {
         Ok(match t {
             0 => Kind::F32,
             8 => Kind::Q8_0,
+            11 => Kind::Q3K,
             12 => Kind::Q4K,
+            13 => Kind::Q5K,
             14 => Kind::Q6K,
-            _ => bail!("unsupported tensor type {t}; use a Q4_K_M, Q4_K_S, Q6_K or Q8_0 GGUF"),
+            _ => bail!("unsupported tensor type {t}; use a Q3_K, Q4_K, Q5_K, Q6_K or Q8_0 GGUF"),
         })
     }
     /// Row lengths must be a multiple of this. Activations use 256-wide blocks for all quantized kinds.
@@ -37,7 +43,9 @@ impl Kind {
         match self {
             Kind::F32 => n.saturating_mul(4),
             Kind::Q8_0 => n / 32 * Q80_BYTES,
+            Kind::Q3K => n / 256 * Q3K_BYTES,
             Kind::Q4K => n / 256 * Q4K_BYTES,
+            Kind::Q5K => n / 256 * Q5K_BYTES,
             Kind::Q6K => n / 256 * Q6K_BYTES,
         }
     }
@@ -105,6 +113,44 @@ fn unpack_q4k(qs: &[u8]) -> [i8; 256] {
     a
 }
 
+fn unpack_q5k(b: &[u8]) -> [i8; 256] {
+    let mut a = unpack_q4k(&b[48..]);
+    let high: &[u8; 32] = b[16..48].try_into().unwrap();
+    // Bit `j` of the high bytes belongs to the `j`-th group of 32 weights.
+    for (j, a) in a.chunks_exact_mut(32).enumerate() {
+        for (a, h) in a.iter_mut().zip(high) {
+            *a |= (((h >> j) & 1) << 4) as i8;
+        }
+    }
+    a
+}
+
+fn unpack_q3k(b: &[u8]) -> [i8; 256] {
+    let mut a = [0i8; 256];
+    let high: &[u8; 32] = b[..32].try_into().unwrap();
+    for (j, a) in a.chunks_exact_mut(32).enumerate() {
+        let low: &[u8; 32] = b[32 + j / 4 * 32..][..32].try_into().unwrap();
+        for ((a, h), l) in a.iter_mut().zip(high).zip(low) {
+            *a = (((l >> (j % 4 * 2)) & 3) | (((h >> j) & 1) << 2)) as i8 - 4;
+        }
+    }
+    a
+}
+
+/// Sixteen 6-bit scales: low four bits first, then all the top bits packed into the last word.
+#[inline(always)]
+fn q3k_scales(b: &[u8]) -> [i32; 16] {
+    let w = |i: usize| u32::from_le_bytes([b[96 + i], b[97 + i], b[98 + i], b[99 + i]]);
+    let (lo, hi, top) = (w(0), w(4), w(8));
+    let words = [
+        (lo & 0x0f0f0f0f) | ((top << 4) & 0x30303030),
+        (hi & 0x0f0f0f0f) | ((top << 2) & 0x30303030),
+        ((lo >> 4) & 0x0f0f0f0f) | (top & 0x30303030),
+        ((hi >> 4) & 0x0f0f0f0f) | ((top >> 2) & 0x30303030),
+    ];
+    std::array::from_fn(|j| ((words[j / 4] >> (j % 4 * 8)) & 0xff) as i32 - 32)
+}
+
 fn unpack_q6k(b: &[u8]) -> [i8; 256] {
     let mut a = [0i8; 256];
     for j in 0..2 {
@@ -136,25 +182,34 @@ pub fn dequantize_row(kind: Kind, row: &[u8], out: &mut [f32]) {
                 }
             }
         }
-        Kind::Q4K => {
-            for (o, b) in out.chunks_exact_mut(256).zip(row.chunks_exact(Q4K_BYTES)) {
+        Kind::Q4K | Kind::Q5K => {
+            for (o, b) in out.chunks_exact_mut(256).zip(row.chunks_exact(kind.row_bytes(256))) {
                 let (d, dmin) = (rd_f16(b, 0), rd_f16(b, 2));
                 let (sc, mn) = q4k_scales(&b[4..16]);
-                let a = unpack_q4k(&b[16..]);
+                let a = if kind == Kind::Q4K { unpack_q4k(&b[16..]) } else { unpack_q5k(b) };
                 for i in 0..256 {
                     o[i] = d * sc[i / 32] as f32 * a[i] as f32 - dmin * mn[i / 32] as f32;
                 }
             }
         }
-        Kind::Q6K => {
-            for (o, b) in out.chunks_exact_mut(256).zip(row.chunks_exact(Q6K_BYTES)) {
-                let d = rd_f16(b, 208);
-                let a = unpack_q6k(b);
+        Kind::Q3K | Kind::Q6K => {
+            for (o, b) in out.chunks_exact_mut(256).zip(row.chunks_exact(kind.row_bytes(256))) {
+                let (d, sc, a) = signed_block(kind, b);
                 for i in 0..256 {
-                    o[i] = d * (b[192 + i / 16] as i8) as f32 * a[i] as f32;
+                    o[i] = d * sc[i / 16] as f32 * a[i] as f32;
                 }
             }
         }
+    }
+}
+
+/// Scale, group scales and weights of a block without minimums (Q3_K or Q6_K).
+#[inline(always)]
+fn signed_block(kind: Kind, b: &[u8]) -> (f32, [i32; 16], [i8; 256]) {
+    if kind == Kind::Q3K {
+        (rd_f16(b, 108), q3k_scales(b), unpack_q3k(b))
+    } else {
+        (rd_f16(b, 208), std::array::from_fn(|j| b[192 + j] as i8 as i32), unpack_q6k(b))
     }
 }
 
@@ -178,6 +233,11 @@ fn sum_q4k_generic(qs: &[u8], q: &Q8K, sc: &[i32; 8]) -> i32 {
 #[cfg_attr(all(target_arch = "aarch64", target_feature = "dotprod"), allow(dead_code))]
 fn sum_q6k_generic(b: &[u8], q: &Q8K) -> i32 {
     grouped::<16>(&unpack_q6k(b), &q.q, |j| b[192 + j] as i8 as i32)
+}
+
+#[cfg_attr(all(target_arch = "aarch64", target_feature = "dotprod"), allow(dead_code))]
+fn sum_q3k_generic(b: &[u8], q: &Q8K, sc: &[i32; 16]) -> i32 {
+    grouped::<16>(&unpack_q3k(b), &q.q, |j| sc[j])
 }
 
 /// Weighted integer sum of already unpacked weights: groups of 32 (Q4_K) or 16 (Q6_K).
@@ -237,6 +297,31 @@ mod neon {
         }
     }
 
+    pub fn sum_q3k(b: &[u8], q: &Q8K, sc: &[i32; 16]) -> i32 {
+        assert!(b.len() >= 96);
+        unsafe {
+            let (m3, m4, off, z) = (vdupq_n_u8(3), vdupq_n_u8(4), vdupq_n_s8(4), vdupq_n_s32(0));
+            let high = [vld1q_u8(b.as_ptr()), vld1q_u8(b.as_ptr().add(16))];
+            let mut acc = z;
+            for half in 0..2 {
+                let at = b.as_ptr().add(32 + half * 32);
+                let low = [vld1q_u8(at), vld1q_u8(at.add(16))];
+                for k in 0..4 {
+                    let j = half * 4 + k; // group of 32 weights
+                    let (shift, bit) = (vdupq_n_s8(-2 * k as i8), vdupq_n_u8(1 << j));
+                    for h in 0..2 {
+                        let l = vandq_u8(vshlq_u8(low[h], shift), m3);
+                        let w = vorrq_u8(l, vandq_u8(vtstq_u8(high[h], bit), m4));
+                        let a = vsubq_s8(vreinterpretq_s8_u8(w), off);
+                        let g = j * 2 + h; // group of 16 weights
+                        acc = vmlaq_n_s32(acc, sdot(z, a, vld1q_s8(q.q.as_ptr().add(g * 16))), sc[g]);
+                    }
+                }
+            }
+            vaddvq_s32(acc)
+        }
+    }
+
     pub fn sum_q6k(b: &[u8], q: &Q8K) -> i32 {
         assert!(b.len() >= 208);
         unsafe {
@@ -268,9 +353,9 @@ mod neon {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-use neon::{sum_q4k, sum_q6k, sum_unpacked};
+use neon::{sum_q3k, sum_q4k, sum_q6k, sum_unpacked};
 #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
-use {sum_q4k_generic as sum_q4k, sum_q6k_generic as sum_q6k, sum_unpacked_generic as sum_unpacked};
+use {sum_q3k_generic as sum_q3k, sum_q4k_generic as sum_q4k, sum_q6k_generic as sum_q6k, sum_unpacked_generic as sum_unpacked};
 
 /// Dot product of one stored row with an activation row (`x` for F32, `q` otherwise).
 #[inline]
@@ -309,6 +394,18 @@ pub fn dot_row(kind: Kind, row: &[u8], x: &[f32], q: &[Q8K]) -> f32 {
             }
             s
         }
+        Kind::Q3K => {
+            let mut s = 0.0;
+            for (b, q) in row.chunks_exact(Q3K_BYTES).zip(q) {
+                s += q.d * rd_f16(b, 108) * sum_q3k(b, q, &q3k_scales(b)) as f32;
+            }
+            s
+        }
+        Kind::Q5K => {
+            let mut o = [0.0];
+            add_blocks(kind, row, |_| q, &mut o);
+            o[0]
+        }
         Kind::Q6K => {
             let mut s = 0.0;
             for (b, q) in row.chunks_exact(Q6K_BYTES).zip(q) {
@@ -329,19 +426,26 @@ pub fn dot_rows<'a>(
     q: impl Fn(usize) -> &'a [Q8K],
     out: &mut [f32],
 ) {
-    let batched = matches!(kind, Kind::Q4K | Kind::Q6K) && out.len() > 1 && !cfg!(feature = "exact");
-    if !batched {
+    let whole = matches!(kind, Kind::F32 | Kind::Q8_0) || out.len() == 1 || cfg!(feature = "exact");
+    if whole {
         for (i, o) in out.iter_mut().enumerate() {
             *o = dot_row(kind, row, x(i), q(i));
         }
         return;
     }
     out.fill(0.0);
-    if kind == Kind::Q4K {
-        for (b, block) in row.chunks_exact(Q4K_BYTES).enumerate() {
+    add_blocks(kind, row, q, out);
+}
+
+/// Unpack each block of a K-quant row once and add its product with every activation row.
+#[inline]
+fn add_blocks<'a>(kind: Kind, row: &[u8], q: impl Fn(usize) -> &'a [Q8K], out: &mut [f32]) {
+    let blocks = row.chunks_exact(kind.row_bytes(256)).enumerate();
+    if matches!(kind, Kind::Q4K | Kind::Q5K) {
+        for (b, block) in blocks {
             let (d, dmin) = (rd_f16(block, 0), rd_f16(block, 2));
             let (sc, mn) = q4k_scales(&block[4..16]);
-            let w = unpack_q4k(&block[16..]);
+            let w = if kind == Kind::Q4K { unpack_q4k(&block[16..]) } else { unpack_q5k(block) };
             for (i, o) in out.iter_mut().enumerate() {
                 let q = &q(i)[b];
                 let mins: i32 = mn.iter().zip(&q.sums).map(|(m, s)| m * s).sum();
@@ -349,10 +453,8 @@ pub fn dot_rows<'a>(
             }
         }
     } else {
-        for (b, block) in row.chunks_exact(Q6K_BYTES).enumerate() {
-            let d = rd_f16(block, 208);
-            let sc: [i32; 16] = std::array::from_fn(|j| block[192 + j] as i8 as i32);
-            let w = unpack_q6k(block);
+        for (b, block) in blocks {
+            let (d, sc, w) = signed_block(kind, block);
             for (i, o) in out.iter_mut().enumerate() {
                 let q = &q(i)[b];
                 *o += q.d * d * sum_unpacked::<16>(&w, q, &sc) as f32;
@@ -409,14 +511,15 @@ mod tests {
     #[test]
     fn kernels_match_dequantized_math() {
         let mut r = Rng(0x9E3779B97F4A7C15);
-        for kind in [Kind::Q8_0, Kind::Q4K, Kind::Q6K] {
+        for kind in [Kind::Q8_0, Kind::Q3K, Kind::Q4K, Kind::Q5K, Kind::Q6K] {
             for _ in 0..50 {
                 let n = 768;
                 let mut row: Vec<u8> = (0..kind.row_bytes(n)).map(|_| r.byte()).collect();
                 let small = f16::from_f32(0.01).to_le_bytes();
                 match kind {
                     Kind::Q8_0 => row.chunks_exact_mut(34).for_each(|b| b[..2].copy_from_slice(&small)),
-                    Kind::Q4K => row.chunks_exact_mut(144).for_each(|b| {
+                    Kind::Q3K => row.chunks_exact_mut(110).for_each(|b| b[108..].copy_from_slice(&small)),
+                    Kind::Q4K | Kind::Q5K => row.chunks_exact_mut(kind.row_bytes(256)).for_each(|b| {
                         b[..2].copy_from_slice(&small);
                         b[2..4].copy_from_slice(&small);
                     }),

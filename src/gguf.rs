@@ -118,7 +118,11 @@ impl Gguf {
             let name = String::from_utf8_lossy(&r.string()?).into_owned();
             let nd = r.u32()?;
             ensure!((1..=4).contains(&nd), "corrupt GGUF: tensor {name} has {nd} dims");
-            let dims = (0..nd).map(|_| r.len()).collect::<Result<Vec<_>>>()?;
+            let mut dims = (0..nd).map(|_| r.len()).collect::<Result<Vec<_>>>()?;
+            // Some writers pad shapes to four dimensions.
+            while dims.len() > 1 && dims.last() == Some(&1) {
+                dims.pop();
+            }
             raw.push((name, dims, r.u32()?, r.u64()?));
         }
         let align = match meta.get("general.alignment") {
@@ -239,5 +243,14 @@ impl Loaded {
     }
     pub fn data(&self) -> &[u8] {
         &self.buf.bytes()[self.skip..self.skip + self.bytes]
+    }
+    #[cfg(target_os = "macos")]
+    pub fn buffer(&self) -> &AlignedBuf {
+        &self.buf
+    }
+    /// Where the tensor starts inside its buffer.
+    #[cfg(target_os = "macos")]
+    pub fn skip(&self) -> usize {
+        self.skip
     }
 }

@@ -49,6 +49,8 @@ pub struct ExpertCache {
     pinned: Vec<bool>,
     used: usize,
     cap: usize,
+    /// Part of `cap` currently used for something else.
+    lent: usize,
     clock: u64,
     half_life: f32,
     fd: i32,
@@ -56,6 +58,8 @@ pub struct ExpertCache {
     done: Receiver<(usize, Result<()>)>,
     /// Reads still outstanding per expert.
     pending: Vec<u8>,
+    /// A read failed, so slot contents cannot be trusted.
+    failed: bool,
     pub stats: Stats,
 }
 
@@ -95,12 +99,14 @@ impl ExpertCache {
             pinned: vec![false; n],
             used: 0,
             cap,
+            lent: 0,
             clock: 0,
             half_life,
             fd,
             jobs,
             done,
             pending: vec![0; n],
+            failed: false,
             stats: Stats::default(),
         }
     }
@@ -110,7 +116,7 @@ impl ExpertCache {
     }
     /// How many experts can safely be pinned at the same time.
     pub fn window(&self) -> usize {
-        self.cap / self.largest().max(1)
+        (self.cap - self.lent) / self.largest().max(1)
     }
     pub fn used(&self) -> usize {
         self.used
@@ -135,26 +141,38 @@ impl ExpertCache {
         self.score[id] * (-((self.clock - self.touched[id]) as f32) / self.half_life).exp2()
     }
 
-    /// Pin the given experts and start loading the absent ones. Returns those ready right now.
-    /// The caller then takes the others from [`wait`](Self::wait) and finally calls [`release`](Self::release).
-    pub fn request(&mut self, ids: &[(usize, usize)]) -> Result<Vec<usize>> {
-        ensure!(ids.len() <= self.window(), "expert cache too small for this request");
+    /// Count uses, which decide what stays cached.
+    pub fn touch(&mut self, ids: &[(usize, usize)]) {
         for &(id, uses) in ids {
             self.score[id] = self.value(id) + uses as f32;
             self.touched[id] = self.clock;
-            self.pinned[id] = true;
         }
-        let mut ready = vec![];
-        for &(id, _) in ids {
+    }
+
+    /// Pin the given experts and start loading the absent ones. Returns those ready right now.
+    /// The caller then takes the others from [`wait`](Self::wait) and finally calls [`release`](Self::release).
+    pub fn request(&mut self, ids: &[(usize, usize)]) -> Result<Vec<usize>> {
+        self.touch(ids);
+        self.load(ids.iter().map(|i| i.0))?;
+        Ok(ids.iter().map(|i| i.0).filter(|&id| self.pending[id] == 0).collect())
+    }
+
+    /// Pin experts and start loading the absent ones, without counting this as a use.
+    pub fn load(&mut self, ids: impl Iterator<Item = usize> + Clone) -> Result<()> {
+        ensure!(ids.clone().count() <= self.window(), "expert cache too small for this request");
+        if std::mem::take(&mut self.failed) {
+            self.clear();
+        }
+        ids.clone().for_each(|id| self.pinned[id] = true);
+        for id in ids {
             if self.slots[id].is_some() {
                 self.stats.hits += 1;
-                ready.push(id);
                 continue;
             }
             self.stats.misses += 1;
             let size = span_total(&self.parts[id]);
             let mut spare = None;
-            while self.used + size > self.cap {
+            while self.used + size > self.cap - self.lent {
                 let old = self.evict()?;
                 spare = Some(old).filter(|b| b.len() == size);
             }
@@ -179,7 +197,38 @@ impl ExpertCache {
             self.slots[id] = Some(Slot { buf, at });
             self.resident.push(id);
         }
-        Ok(ready)
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    /// Give up `bytes` of the cache for other uses, or take them back with 0.
+    /// Nothing may be pinned or loading.
+    pub fn lend(&mut self, bytes: usize) -> Result<()> {
+        self.lent = bytes.min(self.cap);
+        while self.used > self.cap - self.lent {
+            self.evict()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    /// Block until all of these experts have arrived.
+    pub fn wait_for(&mut self, ids: impl Iterator<Item = usize> + Clone) -> Result<()> {
+        while ids.clone().any(|id| self.pending[id] != 0) {
+            self.wait(usize::MAX)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    /// After an error elsewhere: let outstanding reads end, then unpin everything.
+    pub fn settle(&mut self) {
+        while self.pending.iter().any(|&p| p != 0) {
+            let Ok((id, r)) = self.done.recv() else { break };
+            self.pending[id] -= 1;
+            self.failed |= r.is_err();
+        }
+        self.pinned.fill(false);
     }
 
     fn evict(&mut self) -> Result<AlignedBuf> {
@@ -210,12 +259,13 @@ impl ExpertCache {
             self.finish(id, r, &mut out, &mut failed);
         }
         let Some(e) = failed else { return Ok(out) };
-        // Buffers must outlive every outstanding read, so drain before freeing them.
+        // Wait for outstanding reads. The buffers stay until the next request, since the GPU may
+        // still be working on experts that did arrive.
         while self.pending.iter().any(|&p| p != 0) {
             let (id, _) = self.done.recv()?;
             self.pending[id] -= 1;
         }
-        self.clear();
+        self.failed = true;
         Err(e)
     }
 
@@ -228,7 +278,7 @@ impl ExpertCache {
         }
     }
 
-    /// Drop everything. Only used after a failed read, when slot contents cannot be trusted.
+    /// Drop everything.
     fn clear(&mut self) {
         self.slots.iter_mut().for_each(|s| *s = None);
         self.resident.clear();
@@ -236,10 +286,8 @@ impl ExpertCache {
         self.used = 0;
     }
 
-    pub fn release(&mut self, ids: &[(usize, usize)]) {
-        for &(id, _) in ids {
-            self.pinned[id] = false;
-        }
+    pub fn release(&mut self, ids: impl Iterator<Item = usize>) {
+        ids.for_each(|id| self.pinned[id] = false);
     }
 
     /// Bytes of part `k` of an expert that `request` or `wait` reported as ready.
@@ -247,6 +295,14 @@ impl ExpertCache {
         assert_eq!(self.pending[id], 0);
         let s = self.slots[id].as_ref().expect("expert not resident");
         &s.buf.bytes()[s.at[k]..s.at[k] + self.parts[id][k].bytes]
+    }
+
+    /// The memory of a ready expert and where its three parts start.
+    #[cfg(target_os = "macos")]
+    pub fn buffer(&self, id: usize) -> (&AlignedBuf, [usize; 3]) {
+        assert_eq!(self.pending[id], 0);
+        let s = self.slots[id].as_ref().expect("expert not resident");
+        (&s.buf, s.at)
     }
 }
 
@@ -282,7 +338,7 @@ mod tests {
                     assert!(c.part(id, k).iter().all(|&b| b as usize == id * 3 + k));
                 }
             }
-            c.release(&ids);
+            c.release(ids.iter().map(|i| i.0));
         }
         assert!(c.stats.misses > 0 && c.stats.hits > 0);
         std::fs::remove_file(path).unwrap();
@@ -298,8 +354,8 @@ mod tests {
         let mut c = ExpertCache::new(f.as_raw_fd(), vec![[ok; 3], [ok, bad, ok]], 1 << 20, 2, 8.0);
         assert!(c.request(&[(1, 1)]).unwrap().is_empty());
         assert!(c.wait(1).is_err());
-        assert_eq!(c.used(), 0);
         c.request(&[(0, 1)]).unwrap();
+        assert_eq!(c.resident(), 1, "the failed expert should be gone");
         assert_eq!(c.wait(1).unwrap(), vec![0]);
         assert_eq!(c.part(0, 2)[99], 7);
         std::fs::remove_file(path).unwrap();

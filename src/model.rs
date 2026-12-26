@@ -1,4 +1,5 @@
-//! Qwen3 / Qwen3-MoE forward pass on the CPU under a fixed memory budget.
+//! Qwen3 / Qwen3-MoE forward pass under a fixed memory budget. Runs on the CPU; on Apple silicon
+//! prompts go through the GPU.
 //!
 //! Always in RAM: attention, norms, routers, output head and the KV cache (about 1 GB for the 30B model).
 //! On SSD: the experts (about 95% of the file), read through [`ExpertCache`], and the embedding
@@ -15,8 +16,11 @@ use half::f16;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 
-/// Prompt tokens processed together. Each expert is loaded once per batch, so bigger means less I/O.
-pub const BATCH: usize = 1024;
+#[cfg(target_os = "macos")]
+mod gpu;
+
+/// Prompt tokens processed together on the CPU. Each expert is loaded once per batch, so bigger means less I/O.
+const BATCH: usize = 1024;
 /// Tokenizer, server, thread stacks and allocator slack.
 const RUNTIME_RESERVE: usize = 160 << 20;
 
@@ -26,6 +30,9 @@ pub struct Options {
     pub threads: usize,
     pub io_threads: usize,
     pub half_life: f32,
+    /// Process prompts on the GPU where supported.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub gpu: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +99,9 @@ pub struct MemoryPlan {
 }
 
 pub struct Model {
+    /// Declared first, so that it is dropped before the memory it refers to.
+    #[cfg(target_os = "macos")]
+    gpu: Option<gpu::Gpu>,
     file: File,
     s: Shape,
     pub vocab: usize,
@@ -104,7 +114,8 @@ pub struct Model {
     kv: [AlignedBuf; 2],
     kv_f32: [Vec<f32>; 2],
     rope_freq: Vec<f32>,
-    moe_out: Vec<f32>,
+    moe_out: AlignedBuf,
+    cpu_batch: usize,
     qbuf: Vec<Q8K>,
     pub cache: ExpertCache,
     pool: Pool,
@@ -152,19 +163,29 @@ impl Model {
         let weights = sum(&|n| !is_expert(n) && (n != "token_embd.weight" || n == head_name));
         let kv_dim = s.kv_heads * s.head_dim;
         let kv_half = n_layers * s.ctx * kv_dim * 2;
-        let batch = BATCH.min(s.ctx);
+        #[cfg(target_os = "macos")]
+        let metal = if opt.gpu { gpu::Metal::for_model(&g, s.head_dim)? } else { None };
+        #[cfg(target_os = "macos")]
+        let cpu_batch = if metal.is_some() { gpu::MIN_TOKENS } else { BATCH };
+        #[cfg(not(target_os = "macos"))]
+        let cpu_batch = BATCH;
+        let batch = cpu_batch.min(s.ctx);
+        #[cfg(target_os = "macos")]
+        let reserve = RUNTIME_RESERVE + if metal.is_some() { gpu::RESERVE } else { 0 };
+        #[cfg(not(target_os = "macos"))]
+        let reserve = RUNTIME_RESERVE;
         let kv_f32 = s.ctx * kv_dim * 4;
         // Activations, attention projections and MoE outputs for one batch.
         // Attention scores: one token chunk against the full context, per thread.
         let scores = opt.threads * 32 * s.ctx * 4;
         let scratch = 2 * kv_f32 + scores + batch * 4 * (8 * dim + 4 * heads * s.head_dim + s.experts_used * dim);
-        let fixed = weights + 2 * kv_half + scratch + RUNTIME_RESERVE;
+        let fixed = weights + 2 * kv_half + scratch + reserve;
         let gb = |b: usize| b as f64 / 1e9;
         ensure!(
             fixed < opt.ram_bytes,
             "{:.2} GB is not enough: weights {:.2} + KV cache {:.2} + working memory {:.2} GB. \
              Raise --ram-gb or lower --ctx",
-            gb(opt.ram_bytes), gb(weights), gb(2 * kv_half), gb(scratch + RUNTIME_RESERVE)
+            gb(opt.ram_bytes), gb(weights), gb(2 * kv_half), gb(scratch + reserve)
         );
         let cap = opt.ram_bytes - fixed;
 
@@ -240,7 +261,13 @@ impl Model {
             gb(cache.cap())
         );
         let expert_cache = cache.cap();
-        Ok(Self {
+        // RAM that neither the model nor its experts can use.
+        #[cfg(target_os = "macos")]
+        let spare = cap - expert_cache;
+        #[allow(unused_mut)]
+        let mut model = Self {
+            #[cfg(target_os = "macos")]
+            gpu: None,
             vocab,
             embd,
             layers,
@@ -250,7 +277,8 @@ impl Model {
             kv: [AlignedBuf::new(kv_half)?, AlignedBuf::new(kv_half)?],
             kv_f32: [vec![0.0; s.ctx * kv_dim], vec![0.0; s.ctx * kv_dim]],
             rope_freq,
-            moe_out: vec![0.0; batch * s.experts_used * dim],
+            moe_out: AlignedBuf::new(batch * s.experts_used * dim * 4)?,
+            cpu_batch: batch,
             qbuf: vec![],
             cache,
             pool: Pool::new(opt.threads),
@@ -259,14 +287,19 @@ impl Model {
                 weights,
                 kv_cache: 2 * kv_half,
                 scratch,
-                reserve: RUNTIME_RESERVE,
+                reserve,
                 expert_cache,
                 experts_on_disk,
             },
             parameters,
             file: g.file,
             s,
-        })
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = metal {
+            model.gpu = gpu::Gpu::new(metal, &model, spare)?;
+        }
+        Ok(model)
     }
 
     pub fn ctx(&self) -> usize {
@@ -275,18 +308,51 @@ impl Model {
     pub fn threads(&self) -> usize {
         self.pool.threads()
     }
+    /// Most tokens that [`forward`](Self::forward) accepts at once.
+    pub fn max_batch(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            return g.max_batch;
+        }
+        self.cpu_batch
+    }
+    pub fn uses_gpu(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.gpu.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
 
-    /// Run `tokens` at position `pos` (at most [`BATCH`]). Returns logits of the last one if asked.
+    /// Run `tokens` at position `pos` (at most [`max_batch`](Self::max_batch)). Returns logits of the last one if asked.
     pub fn forward(&mut self, tokens: &[u32], pos: usize, want_logits: bool) -> Result<Vec<f32>> {
         let (n, d) = (tokens.len(), self.s.dim);
-        ensure!(n > 0 && n <= BATCH && pos + n <= self.s.ctx, "token batch does not fit the context");
+        ensure!(n > 0 && n <= self.max_batch() && pos + n <= self.s.ctx, "token batch does not fit the context");
         let mut x = self.embed(tokens)?;
         self.cache.tick(n);
+        self.run_layers(&mut x, n, pos)?;
+        if !want_logits {
+            return Ok(vec![]);
+        }
+        let last = normed(&mut self.pool, &x[(n - 1) * d..], &self.out_norm, self.s.eps);
+        Ok(matmul(&mut self.pool, &mut self.qbuf, &self.head, &last))
+    }
+
+    /// Updates `x` (one row per token) and the KV cache.
+    fn run_layers(&mut self, x: &mut [f32], n: usize, pos: usize) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if n >= gpu::MIN_TOKENS {
+            if let Some(g) = self.gpu.take() {
+                let r = self.layers_on_gpu(&g, x, n, pos);
+                self.gpu = Some(g);
+                return r;
+            }
+        }
+        let d = self.s.dim;
         for l in 0..self.layers.len() {
-            let h = normed(&mut self.pool, &x, &self.layers[l].attn_norm, self.s.eps);
+            let h = normed(&mut self.pool, x, &self.layers[l].attn_norm, self.s.eps);
             let a = self.attention(l, &h, n, pos);
-            add(&mut self.pool, &mut x, &a, d);
-            let h = normed(&mut self.pool, &x, &self.layers[l].ffn_norm, self.s.eps);
+            add(&mut self.pool, x, &a, d);
+            let h = normed(&mut self.pool, x, &self.layers[l].ffn_norm, self.s.eps);
             match &self.layers[l].ffn {
                 Ffn::Dense { gate, up, down } => {
                     let mut g = matmul(&mut self.pool, &mut self.qbuf, gate, &h);
@@ -295,16 +361,12 @@ impl Model {
                     let o = Out::new(&mut g);
                     self.pool.run(n, |i| swiglu(unsafe { o.range(i * w, w) }, &u[i * w..(i + 1) * w]));
                     let f = matmul(&mut self.pool, &mut self.qbuf, down, &g);
-                    add(&mut self.pool, &mut x, &f, d);
+                    add(&mut self.pool, x, &f, d);
                 }
-                Ffn::Moe { .. } => self.moe(l, &h, &mut x, n).with_context(|| format!("layer {l}"))?,
+                Ffn::Moe { .. } => self.moe(l, &h, x, n).with_context(|| format!("layer {l}"))?,
             }
         }
-        if !want_logits {
-            return Ok(vec![]);
-        }
-        let last = normed(&mut self.pool, &x[(n - 1) * d..], &self.out_norm, self.s.eps);
-        Ok(matmul(&mut self.pool, &mut self.qbuf, &self.head, &last))
+        Ok(())
     }
 
     fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
@@ -320,48 +382,30 @@ impl Model {
     }
 
     fn attention(&mut self, l: usize, h: &[f32], n: usize, pos: usize) -> Vec<f32> {
-        let Shape { heads, kv_heads, head_dim: hd, ctx, eps, .. } = self.s;
+        let Shape { heads, kv_heads, head_dim: hd, ctx, .. } = self.s;
         let layer = &self.layers[l];
         let pool = &mut self.pool;
         let mut q = matmul(pool, &mut self.qbuf, &layer.q, h);
         let mut k = matmul(pool, &mut self.qbuf, &layer.k, h);
         let v = matmul(pool, &mut self.qbuf, &layer.v, h);
-        let freq = &self.rope_freq;
-        let (qo, ko) = (Out::new(&mut q), Out::new(&mut k));
-        pool.run(n, |i| {
-            let (sin, cos): (Vec<f32>, Vec<f32>) = freq.iter().map(|f| ((pos + i) as f32 * f).sin_cos()).unzip();
-            for (o, heads, norm) in [(&qo, heads, &layer.q_norm), (&ko, kv_heads, &layer.k_norm)] {
-                for j in 0..heads {
-                    let r = unsafe { o.range((i * heads + j) * hd, hd) };
-                    rms_norm(r, norm, eps);
-                    rotate(r, &sin, &cos);
-                }
-            }
-        });
+        position(pool, self.s, layer, &self.rope_freq, &mut q, &mut k, pos);
+        store_kv(pool, self.s, l, &mut self.kv, &k, &v, pos);
 
-        // Append to the half-precision store, then expand this layer's history once for all heads.
+        // Expand this layer's history once for all heads.
         let end = pos + n;
         let base = l * kv_heads * ctx * hd;
         let [ks, vs] = &mut self.kv;
-        let (ks, vs) = (Out::new(ks.as_u16_mut()), Out::new(vs.as_u16_mut()));
+        let (ks, vs) = (halves(ks), halves(vs));
         let [kf, vf] = &mut self.kv_f32;
         let (kfo, vfo) = (Out::new(&mut *kf), Out::new(&mut *vf));
         const SPAN: usize = 256;
         let spans = end.div_ceil(SPAN);
         pool.run(kv_heads * spans, |t| {
             let (j, from) = (t / spans, t % spans * SPAN);
-            let to = (from + SPAN).min(end);
-            for (store, wide, new) in [(&ks, &kfo, &k), (&vs, &vfo, &v)] {
-                let at = (j * ctx + from) * hd;
-                let half: &mut [f16] = unsafe {
-                    let s = store.range(base + at, (to - from) * hd);
-                    std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut f16, s.len())
-                };
-                for p in from.max(pos)..to {
-                    let src = &new[((p - pos) * kv_heads + j) * hd..][..hd];
-                    half[(p - from) * hd..][..hd].convert_from_f32_slice(src);
-                }
-                half.convert_to_f32_slice(unsafe { wide.range(at, (to - from) * hd) });
+            let at = (j * ctx + from) * hd;
+            let len = (from + SPAN).min(end) * hd - from * hd;
+            for (store, wide) in [(&*ks, &kfo), (&*vs, &vfo)] {
+                store[base + at..][..len].convert_to_f32_slice(unsafe { wide.range(at, len) });
             }
         });
         let (kf, vf) = (&*kf, &*vf);
@@ -410,26 +454,13 @@ impl Model {
         let Ffn::Moe { router } = &self.layers[l].ffn else { unreachable!() };
         let logits = matmul(&mut self.pool, &mut self.qbuf, router, h);
 
-        // uses[e] lists (token, slot, weight) for every token routed to expert e.
-        let mut uses: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; experts];
-        let mut order: Vec<usize> = Vec::with_capacity(experts);
-        for (t, row) in logits.chunks_exact(experts).enumerate() {
-            order.clear();
-            order.extend(0..experts);
-            order.select_nth_unstable_by(used - 1, |&a, &b| row[b].total_cmp(&row[a]));
-            // Weights are renormalized over the chosen experts, which equals a softmax over them.
-            let mut w: Vec<f32> = order[..used].iter().map(|&e| row[e]).collect();
-            softmax(&mut w);
-            for (k, (&e, w)) in order[..used].iter().zip(w).enumerate() {
-                uses[e].push((t, k, w));
-            }
-        }
+        let uses = route(&logits, experts, used);
         let wanted: Vec<(usize, usize)> =
             (0..experts).filter(|&e| !uses[e].is_empty()).map(|e| (l * experts + e, uses[e].len())).collect();
 
         quantize_rows(&mut self.pool, &mut self.qbuf, h, d);
         let (fmt, qh) = (self.formats[l], &self.qbuf[..]);
-        let results = Out::new(&mut self.moe_out[..n * used * d]);
+        let results = Out::new(&mut self.moe_out.as_f32_mut()[..n * used * d]);
         // Pinning at most half the cache leaves the hotter half in place during big batches.
         let window = (self.cache.window() / 2).max(used);
         for group in wanted.chunks(window) {
@@ -454,9 +485,9 @@ impl Model {
                 });
                 ready.clear();
             }
-            self.cache.release(group);
+            self.cache.release(group.iter().map(|g| g.0));
         }
-        let (moe_out, xo) = (&self.moe_out, Out::new(x));
+        let (moe_out, xo) = (self.moe_out.as_f32(), Out::new(x));
         self.pool.run(n, |t| {
             let x = unsafe { xo.range(t * d, d) };
             for r in moe_out[t * used * d..(t + 1) * used * d].chunks_exact(d) {
@@ -465,6 +496,62 @@ impl Model {
         });
         Ok(())
     }
+}
+
+/// For every expert, the (token, slot, weight) of each token routed to it.
+fn route(logits: &[f32], experts: usize, used: usize) -> Vec<Vec<(usize, usize, f32)>> {
+    let mut uses = vec![vec![]; experts];
+    let mut order: Vec<usize> = Vec::with_capacity(experts);
+    for (t, row) in logits.chunks_exact(experts).enumerate() {
+        order.clear();
+        order.extend(0..experts);
+        order.select_nth_unstable_by(used - 1, |&a, &b| row[b].total_cmp(&row[a]));
+        // Weights are renormalized over the chosen experts, which equals a softmax over them.
+        let mut w: Vec<f32> = order[..used].iter().map(|&e| row[e]).collect();
+        softmax(&mut w);
+        for (k, (&e, w)) in order[..used].iter().zip(w).enumerate() {
+            uses[e].push((t, k, w));
+        }
+    }
+    uses
+}
+
+/// Normalize queries and keys, then apply rotary position embeddings.
+fn position(pool: &mut Pool, s: Shape, layer: &Layer, freq: &[f32], q: &mut [f32], k: &mut [f32], pos: usize) {
+    let hd = s.head_dim;
+    let n = q.len() / (s.heads * hd);
+    let (qo, ko) = (Out::new(q), Out::new(k));
+    pool.run(n, |i| {
+        let (sin, cos): (Vec<f32>, Vec<f32>) = freq.iter().map(|f| ((pos + i) as f32 * f).sin_cos()).unzip();
+        for (o, heads, norm) in [(&qo, s.heads, &layer.q_norm), (&ko, s.kv_heads, &layer.k_norm)] {
+            for j in 0..heads {
+                let r = unsafe { o.range((i * heads + j) * hd, hd) };
+                rms_norm(r, norm, s.eps);
+                rotate(r, &sin, &cos);
+            }
+        }
+    });
+}
+
+fn halves(b: &mut AlignedBuf) -> &mut [f16] {
+    let s = b.as_u16_mut();
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut f16, s.len()) }
+}
+
+/// Append new keys and values of layer `l` to the half-precision store.
+fn store_kv(pool: &mut Pool, s: Shape, l: usize, kv: &mut [AlignedBuf; 2], k: &[f32], v: &[f32], pos: usize) {
+    let (heads, hd) = (s.kv_heads, s.head_dim);
+    let base = l * heads * s.ctx * hd;
+    let [ks, vs] = kv;
+    let (ks, vs) = (Out::new(halves(ks)), Out::new(halves(vs)));
+    pool.run(k.len() / (heads * hd), |i| {
+        for (store, new) in [(&ks, k), (&vs, v)] {
+            for j in 0..heads {
+                let to = unsafe { store.range(base + (j * s.ctx + pos + i) * hd, hd) };
+                to.convert_from_f32_slice(&new[(i * heads + j) * hd..][..hd]);
+            }
+        }
+    });
 }
 
 /// One expert (SwiGLU MLP) applied to a few tokens; weighted results go to `out[token][slot]`.
@@ -562,11 +649,19 @@ fn add(pool: &mut Pool, x: &mut [f32], y: &[f32], d: usize) {
 }
 
 fn normed(pool: &mut Pool, x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let d = w.len();
-    let mut y = x.to_vec();
-    let o = Out::new(&mut y);
-    pool.run(x.len() / d, |i| rms_norm(unsafe { o.range(i * d, d) }, w, eps));
+    let mut y = vec![0.0; x.len()];
+    norm_into(pool, x, w, eps, &mut y);
     y
+}
+
+fn norm_into(pool: &mut Pool, x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let d = w.len();
+    let o = Out::new(out);
+    pool.run(x.len() / d, |i| {
+        let y = unsafe { o.range(i * d, d) };
+        y.copy_from_slice(&x[i * d..(i + 1) * d]);
+        rms_norm(y, w, eps);
+    });
 }
 
 fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
@@ -636,7 +731,7 @@ mod tests {
 
     /// Write a tiny random F32 MoE model so the whole path is testable without a download.
     fn tiny(path: &Path) {
-        let (d, hidden, vocab, layers, experts) = (32usize, 24usize, 64usize, 3usize, 16usize);
+        let (d, hidden, vocab, layers, experts) = (32usize, 64usize, 64usize, 3usize, 16usize);
         let (mut head, mut data) = (vec![], vec![]);
         let str = |o: &mut Vec<u8>, s: &str| {
             o.extend((s.len() as u64).to_le_bytes());
@@ -683,8 +778,9 @@ mod tests {
         let mut seed = 1u32;
         for (name, dims) in &tensors {
             str(&mut head, name);
-            head.extend((dims.len() as u32).to_le_bytes());
-            dims.iter().for_each(|&x| head.extend((x as u64).to_le_bytes()));
+            // Padded to four dimensions, as recent llama.cpp versions write them.
+            head.extend(4u32.to_le_bytes());
+            (0..4).for_each(|i| head.extend((*dims.get(i).unwrap_or(&1) as u64).to_le_bytes()));
             head.extend(0u32.to_le_bytes());
             head.extend((data.len() as u64).to_le_bytes());
             for _ in 0..dims.iter().product::<usize>() {
@@ -700,7 +796,11 @@ mod tests {
     }
 
     fn load(path: &Path, threads: usize) -> Model {
-        let opt = Options { ram_bytes: 400 << 20, ctx: 128, threads, io_threads: 3, half_life: 16.0 };
+        load_with(path, threads, false)
+    }
+
+    fn load_with(path: &Path, threads: usize, gpu: bool) -> Model {
+        let opt = Options { ram_bytes: 400 << 20, ctx: 128, threads, io_threads: 3, half_life: 16.0, gpu };
         Model::load(Gguf::open(path).unwrap(), &opt).unwrap()
     }
 
@@ -732,11 +832,37 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A long prompt in several batches, then single tokens on the CPU that read the GPU's KV cache.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_and_cpu_agree() {
+        let path = temp("gpu");
+        tiny(&path);
+        let tokens: Vec<u32> = (0..125).map(|i| (i * 29 + 3) % 64).collect();
+        let (mut cpu, mut gpu) = (load(&path, 4), load_with(&path, 4, true));
+        if !gpu.uses_gpu() {
+            return; // e.g. a virtual machine
+        }
+        let cap = gpu.cache.largest() * 8;
+        gpu.cache.set_cap(cap);
+        let mut pos = 0;
+        for n in [70, 33, 20, 1, 1] {
+            let batch = &tokens[pos..pos + n];
+            let (a, b) = (cpu.forward(batch, pos, true).unwrap(), gpu.forward(batch, pos, true).unwrap());
+            for (a, b) in a.iter().zip(&b) {
+                assert!((a - b).abs() < 0.02, "at {pos}: {a} vs {b}");
+            }
+            assert!(gpu.cache.used() <= cap);
+            pos += n;
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn too_small_a_budget_is_refused() {
         let path = temp("small");
         tiny(&path);
-        let opt = Options { ram_bytes: 1 << 20, ctx: 128, threads: 1, io_threads: 1, half_life: 16.0 };
+        let opt = Options { ram_bytes: 1 << 20, ctx: 128, threads: 1, io_threads: 1, half_life: 16.0, gpu: false };
         assert!(Model::load(Gguf::open(&path).unwrap(), &opt).is_err());
         std::fs::remove_file(path).unwrap();
     }
