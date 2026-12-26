@@ -2,6 +2,7 @@
 name = "llmfi"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Serve 30B-class Mixture-of-Experts LLMs under a fixed RAM budget by streaming experts from SSD"
 
 [dependencies]

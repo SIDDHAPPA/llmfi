@@ -179,3 +179,7 @@ For both formats, token ids match llama.cpp on all seven test prompts. So does t
 the 4-bit 30B model where two candidates are practically tied and rounding decides. With activations kept in floating point on both sides, log-probabilities agree within 0.07
 (`scripts/spread.py`, 0.6B model). In normal use, 8-bit rounding shifts them by up to about 0.9, similar to the spread between
 llama.cpp's own backends.
+
+## License
+
+[MIT](LICENSE)
