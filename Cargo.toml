@@ -1,0 +1,29 @@
+[package]
+name = "llmfi"
+version = "0.1.0"
+edition = "2021"
+description = "Serve 30B-class Mixture-of-Experts LLMs under a fixed RAM budget by streaming experts from SSD"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+half = "2"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
+tokio-stream = "0.1"
+unicode-properties = "0.1"
+
+[features]
+# Slow reference mode: activations stay in floating point. Used to verify the fast kernels.
+exact = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# A panic in a compute thread would otherwise leave the pool waiting forever.
+panic = "abort"

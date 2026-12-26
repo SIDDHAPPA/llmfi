@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Check llmfi against llama.cpp: identical token ids, near-identical next-token probabilities.
+
+usage: compare.py model.gguf [--ram-gb 5]      (needs llama-server on PATH)
+"""
+import argparse, json, subprocess, time, urllib.request
+
+PROMPTS = [
+    "The capital of France is",
+    "def fibonacci(n):\n    if n <",
+    "I'm sure they'll say it's 12345.67 €!  \n\n\t Next   line\r\n",
+    "नमस्ते, आप कैसे हैं? ಕನ್ನಡ 你好，世界 🙂 naïve Ünïcode",
+    "<|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n",
+    "Once upon a time, " + "the quick brown fox jumps over the lazy dog, and " * 70 + "then the",
+]
+PORT = 18181
+
+
+def post(path, body):
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=300))
+
+
+a = argparse.ArgumentParser()
+a.add_argument("model")
+a.add_argument("--ram-gb", default="5")
+a = a.parse_args()
+
+ours = subprocess.run(["target/release/llmfi", "inspect", "-m", a.model, "--ram-gb", a.ram_gb, *PROMPTS],
+                      check=True, stdout=subprocess.PIPE, text=True).stdout.splitlines()
+ours = [json.loads(l) for l in ours]
+srv = subprocess.Popen(["llama-server", "-m", a.model, "--port", str(PORT), "-c", "4096", "-np", "1",
+                        # Plain CPU kernels, so both engines round activations the same way.
+                        "--device", "none", "--no-repack"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(240):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health")
+            break
+        except OSError:
+            assert srv.poll() is None, "llama-server exited"
+            time.sleep(0.5)
+    ok = True
+    for prompt, o in zip(PROMPTS, ours):
+        ids = post("/tokenize", {"content": prompt, "add_special": False, "parse_special": True})["tokens"]
+        r = post("/completion", {"prompt": ids, "n_predict": 1, "temperature": 0, "n_probs": 10})
+        ref = {t["id"]: t["logprob"] for t in r["completion_probabilities"][0]["top_logprobs"]}
+        mine = dict(map(tuple, o["top"]))
+        diff = max(abs(mine[i] - ref[i]) for i in ref if i in mine and ref[i] > -5)
+        same_ids = ids == o["tokens"]
+        # How much less likely llama.cpp finds our top token than its own; small gaps are ties.
+        gap = max(ref.values()) - ref.get(o["top"][0][0], -99)
+        same_top = gap < 0.3
+        # Rounding of 8-bit activations alone moves small models by about 0.5 (see spread.py).
+        ok &= same_ids and same_top and diff < 1.0
+        print(f"tokens {len(ids):4} ids {'same' if same_ids else 'DIFFER'} | top-1 {'DIFFER' if not same_top else 'tie ' if gap else 'same'} "
+              f"| max logprob difference {diff:.3f} | {prompt[:32]!r}")
+    print("PASS" if ok else "FAIL")
+finally:
+    srv.terminate()
+raise SystemExit(not ok)

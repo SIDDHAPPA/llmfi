@@ -1,0 +1,743 @@
+//! Qwen3 / Qwen3-MoE forward pass on the CPU under a fixed memory budget.
+//!
+//! Always in RAM: attention, norms, routers, output head and the KV cache (about 1 GB for the 30B model).
+//! On SSD: the experts (about 95% of the file), read through [`ExpertCache`], and the embedding
+//! table, of which a token needs a single row.
+
+use crate::buf::AlignedBuf;
+use crate::cache::{ExpertCache, Part};
+use crate::gguf::{Gguf, Loaded, TensorInfo};
+use crate::pool::{Out, Pool};
+use crate::quant::{dequantize_row, dot, dot_rows, mul_add, quantize_row, Kind, Q8K};
+use anyhow::{bail, ensure, Context, Result};
+use half::slice::HalfFloatSliceExt;
+use half::f16;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+
+/// Prompt tokens processed together. Each expert is loaded once per batch, so bigger means less I/O.
+pub const BATCH: usize = 1024;
+/// Tokenizer, server, thread stacks and allocator slack.
+const RUNTIME_RESERVE: usize = 160 << 20;
+
+pub struct Options {
+    pub ram_bytes: usize,
+    pub ctx: usize,
+    pub threads: usize,
+    pub io_threads: usize,
+    pub half_life: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Shape {
+    dim: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    ctx: usize,
+    eps: f32,
+    experts: usize,
+    experts_used: usize,
+}
+
+struct Mat {
+    kind: Kind,
+    inp: usize,
+    out: usize,
+    data: Loaded,
+}
+
+impl Mat {
+    fn row(&self, r: usize) -> &[u8] {
+        let n = self.kind.row_bytes(self.inp);
+        &self.data.data()[r * n..(r + 1) * n]
+    }
+}
+
+enum Ffn {
+    Dense { gate: Mat, up: Mat, down: Mat },
+    Moe { router: Mat },
+}
+
+struct Layer {
+    attn_norm: Vec<f32>,
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    ffn: Ffn,
+}
+
+/// Tensor formats and widths of one layer's experts.
+#[derive(Clone, Copy)]
+struct ExpertFormat {
+    gate: Kind,
+    up: Kind,
+    down: Kind,
+    hidden: usize,
+}
+
+#[derive(Default, Clone, Copy, Debug, serde::Serialize)]
+pub struct MemoryPlan {
+    pub limit: usize,
+    pub weights: usize,
+    pub kv_cache: usize,
+    pub scratch: usize,
+    pub reserve: usize,
+    pub expert_cache: usize,
+    pub experts_on_disk: usize,
+}
+
+pub struct Model {
+    file: File,
+    s: Shape,
+    pub vocab: usize,
+    embd: TensorInfo,
+    layers: Vec<Layer>,
+    formats: Vec<ExpertFormat>,
+    out_norm: Vec<f32>,
+    head: Mat,
+    /// Half-precision keys and values: [layer][kv_head][position][head_dim]
+    kv: [AlignedBuf; 2],
+    kv_f32: [Vec<f32>; 2],
+    rope_freq: Vec<f32>,
+    moe_out: Vec<f32>,
+    qbuf: Vec<Q8K>,
+    pub cache: ExpertCache,
+    pool: Pool,
+    pub plan: MemoryPlan,
+    pub parameters: u64,
+}
+
+impl Model {
+    pub fn load(g: Gguf, opt: &Options) -> Result<Self> {
+        let arch = g.str("general.architecture")?;
+        let moe = match arch.as_str() {
+            "qwen3moe" => true,
+            "qwen3" => false,
+            a => bail!("unsupported architecture {a}; supported: qwen3moe, qwen3"),
+        };
+        let key = |k: &str| format!("{arch}.{k}");
+        let dim = g.int(&key("embedding_length"))?;
+        let heads = g.int(&key("attention.head_count"))?;
+        let n_layers = g.int(&key("block_count"))?;
+        let s = Shape {
+            dim,
+            heads,
+            kv_heads: g.int(&key("attention.head_count_kv"))?,
+            head_dim: g.int(&key("attention.key_length"))?,
+            ctx: opt.ctx.min(g.int(&key("context_length"))?),
+            eps: g.float(&key("attention.layer_norm_rms_epsilon"))?,
+            experts: if moe { g.int(&key("expert_count"))? } else { 0 },
+            experts_used: if moe { g.int(&key("expert_used_count"))? } else { 0 },
+        };
+        ensure!(s.ctx > 0, "context size must be positive");
+        ensure!(s.kv_heads > 0 && heads % s.kv_heads == 0 && s.head_dim % 2 == 0, "bad attention shape");
+        ensure!(!moe || (1..=s.experts).contains(&s.experts_used), "bad expert counts");
+
+        let is_expert = |n: &str| n.contains("_exps.");
+        let embd = g.tensor("token_embd.weight")?.clone();
+        ensure!(embd.dims.len() == 2 && embd.dims[0] == dim, "bad embedding shape");
+        let vocab = embd.dims[1];
+        let head_name = if g.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
+
+        // Decide the whole memory layout before loading anything.
+        let sum = |f: &dyn Fn(&str) -> bool| -> usize {
+            g.tensors.iter().filter(|(n, _)| f(n)).map(|(_, t)| t.bytes).sum()
+        };
+        let experts_on_disk = sum(&is_expert);
+        let weights = sum(&|n| !is_expert(n) && (n != "token_embd.weight" || n == head_name));
+        let kv_dim = s.kv_heads * s.head_dim;
+        let kv_half = n_layers * s.ctx * kv_dim * 2;
+        let batch = BATCH.min(s.ctx);
+        let kv_f32 = s.ctx * kv_dim * 4;
+        // Activations, attention projections and MoE outputs for one batch.
+        // Attention scores: one token chunk against the full context, per thread.
+        let scores = opt.threads * 32 * s.ctx * 4;
+        let scratch = 2 * kv_f32 + scores + batch * 4 * (8 * dim + 4 * heads * s.head_dim + s.experts_used * dim);
+        let fixed = weights + 2 * kv_half + scratch + RUNTIME_RESERVE;
+        let gb = |b: usize| b as f64 / 1e9;
+        ensure!(
+            fixed < opt.ram_bytes,
+            "{:.2} GB is not enough: weights {:.2} + KV cache {:.2} + working memory {:.2} GB. \
+             Raise --ram-gb or lower --ctx",
+            gb(opt.ram_bytes), gb(weights), gb(2 * kv_half), gb(scratch + RUNTIME_RESERVE)
+        );
+        let cap = opt.ram_bytes - fixed;
+
+        let vec = |name: String, len: usize| -> Result<Vec<f32>> {
+            let t = g.tensor(&name)?;
+            ensure!(t.kind == Kind::F32 && t.dims == [len], "unexpected format for {name}");
+            let l = Loaded::read(&g.file, t.offset, t.bytes)?;
+            let mut v = vec![0.0; len];
+            dequantize_row(Kind::F32, l.data(), &mut v);
+            Ok(v)
+        };
+        let mat = |name: String, inp: usize, out: usize| -> Result<Mat> {
+            let t = g.tensor(&name)?;
+            ensure!(t.dims == [inp, out], "{name} has shape {:?}, expected [{inp}, {out}]", t.dims);
+            Ok(Mat { kind: t.kind, inp, out, data: Loaded::read(&g.file, t.offset, t.bytes)? })
+        };
+
+        let (mut layers, mut formats, mut parts) = (vec![], vec![], vec![]);
+        for i in 0..n_layers {
+            let n = |t: &str| format!("blk.{i}.{t}.weight");
+            let qdim = heads * s.head_dim;
+            let ffn = if moe {
+                let hidden = g.int(&key("expert_feed_forward_length"))?;
+                let exp = |t: &str, inp: usize, out: usize| -> Result<&TensorInfo> {
+                    let t = g.tensor(&n(t))?;
+                    ensure!(t.dims == [inp, out, s.experts], "layer {i}: bad expert shape {:?}", t.dims);
+                    Ok(t)
+                };
+                let ts = [
+                    exp("ffn_gate_exps", dim, hidden)?,
+                    exp("ffn_up_exps", dim, hidden)?,
+                    exp("ffn_down_exps", hidden, dim)?,
+                ];
+                formats.push(ExpertFormat { gate: ts[0].kind, up: ts[1].kind, down: ts[2].kind, hidden });
+                for e in 0..s.experts {
+                    parts.push(ts.map(|t| {
+                        let bytes = t.bytes / s.experts;
+                        Part { offset: t.offset + (e * bytes) as u64, bytes }
+                    }));
+                }
+                Ffn::Moe { router: mat(n("ffn_gate_inp"), dim, s.experts)? }
+            } else {
+                let hidden = g.int(&key("feed_forward_length"))?;
+                Ffn::Dense {
+                    gate: mat(n("ffn_gate"), dim, hidden)?,
+                    up: mat(n("ffn_up"), dim, hidden)?,
+                    down: mat(n("ffn_down"), hidden, dim)?,
+                }
+            };
+            layers.push(Layer {
+                attn_norm: vec(n("attn_norm"), dim)?,
+                q: mat(n("attn_q"), dim, qdim)?,
+                k: mat(n("attn_k"), dim, kv_dim)?,
+                v: mat(n("attn_v"), dim, kv_dim)?,
+                o: mat(n("attn_output"), qdim, dim)?,
+                q_norm: vec(n("attn_q_norm"), s.head_dim)?,
+                k_norm: vec(n("attn_k_norm"), s.head_dim)?,
+                ffn_norm: vec(n("ffn_norm"), dim)?,
+                ffn,
+            });
+        }
+        let base = g.float(&key("rope.freq_base"))?;
+        let rope_freq = (0..s.head_dim / 2).map(|i| base.powf(-2.0 * i as f32 / s.head_dim as f32)).collect();
+        let out_norm = vec("output_norm.weight".into(), dim)?;
+        let head = mat(head_name.into(), dim, vocab)?;
+        let parameters = g.tensors.values().map(|t| t.dims.iter().product::<usize>() as u64).sum();
+
+        let cache = ExpertCache::new(g.file.as_raw_fd(), parts, cap, opt.io_threads, opt.half_life);
+        // One token must be able to hold all of its experts, plus room to swap.
+        ensure!(
+            !moe || cache.window() >= 2 * s.experts_used,
+            "only {:.2} GB is left for experts. Raise --ram-gb or lower --ctx",
+            gb(cache.cap())
+        );
+        let expert_cache = cache.cap();
+        Ok(Self {
+            vocab,
+            embd,
+            layers,
+            formats,
+            out_norm,
+            head,
+            kv: [AlignedBuf::new(kv_half)?, AlignedBuf::new(kv_half)?],
+            kv_f32: [vec![0.0; s.ctx * kv_dim], vec![0.0; s.ctx * kv_dim]],
+            rope_freq,
+            moe_out: vec![0.0; batch * s.experts_used * dim],
+            qbuf: vec![],
+            cache,
+            pool: Pool::new(opt.threads),
+            plan: MemoryPlan {
+                limit: opt.ram_bytes,
+                weights,
+                kv_cache: 2 * kv_half,
+                scratch,
+                reserve: RUNTIME_RESERVE,
+                expert_cache,
+                experts_on_disk,
+            },
+            parameters,
+            file: g.file,
+            s,
+        })
+    }
+
+    pub fn ctx(&self) -> usize {
+        self.s.ctx
+    }
+    pub fn threads(&self) -> usize {
+        self.pool.threads()
+    }
+
+    /// Run `tokens` at position `pos` (at most [`BATCH`]). Returns logits of the last one if asked.
+    pub fn forward(&mut self, tokens: &[u32], pos: usize, want_logits: bool) -> Result<Vec<f32>> {
+        let (n, d) = (tokens.len(), self.s.dim);
+        ensure!(n > 0 && n <= BATCH && pos + n <= self.s.ctx, "token batch does not fit the context");
+        let mut x = self.embed(tokens)?;
+        self.cache.tick(n);
+        for l in 0..self.layers.len() {
+            let h = normed(&mut self.pool, &x, &self.layers[l].attn_norm, self.s.eps);
+            let a = self.attention(l, &h, n, pos);
+            add(&mut self.pool, &mut x, &a, d);
+            let h = normed(&mut self.pool, &x, &self.layers[l].ffn_norm, self.s.eps);
+            match &self.layers[l].ffn {
+                Ffn::Dense { gate, up, down } => {
+                    let mut g = matmul(&mut self.pool, &mut self.qbuf, gate, &h);
+                    let u = matmul(&mut self.pool, &mut self.qbuf, up, &h);
+                    let w = gate.out;
+                    let o = Out::new(&mut g);
+                    self.pool.run(n, |i| swiglu(unsafe { o.range(i * w, w) }, &u[i * w..(i + 1) * w]));
+                    let f = matmul(&mut self.pool, &mut self.qbuf, down, &g);
+                    add(&mut self.pool, &mut x, &f, d);
+                }
+                Ffn::Moe { .. } => self.moe(l, &h, &mut x, n).with_context(|| format!("layer {l}"))?,
+            }
+        }
+        if !want_logits {
+            return Ok(vec![]);
+        }
+        let last = normed(&mut self.pool, &x[(n - 1) * d..], &self.out_norm, self.s.eps);
+        Ok(matmul(&mut self.pool, &mut self.qbuf, &self.head, &last))
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let d = self.s.dim;
+        let mut x = vec![0.0; tokens.len() * d];
+        let rb = self.embd.kind.row_bytes(d);
+        for (&t, x) in tokens.iter().zip(x.chunks_exact_mut(d)) {
+            ensure!((t as usize) < self.vocab, "token id {t} out of range");
+            let row = Loaded::read(&self.file, self.embd.offset + t as u64 * rb as u64, rb)?;
+            dequantize_row(self.embd.kind, row.data(), x);
+        }
+        Ok(x)
+    }
+
+    fn attention(&mut self, l: usize, h: &[f32], n: usize, pos: usize) -> Vec<f32> {
+        let Shape { heads, kv_heads, head_dim: hd, ctx, eps, .. } = self.s;
+        let layer = &self.layers[l];
+        let pool = &mut self.pool;
+        let mut q = matmul(pool, &mut self.qbuf, &layer.q, h);
+        let mut k = matmul(pool, &mut self.qbuf, &layer.k, h);
+        let v = matmul(pool, &mut self.qbuf, &layer.v, h);
+        let freq = &self.rope_freq;
+        let (qo, ko) = (Out::new(&mut q), Out::new(&mut k));
+        pool.run(n, |i| {
+            let (sin, cos): (Vec<f32>, Vec<f32>) = freq.iter().map(|f| ((pos + i) as f32 * f).sin_cos()).unzip();
+            for (o, heads, norm) in [(&qo, heads, &layer.q_norm), (&ko, kv_heads, &layer.k_norm)] {
+                for j in 0..heads {
+                    let r = unsafe { o.range((i * heads + j) * hd, hd) };
+                    rms_norm(r, norm, eps);
+                    rotate(r, &sin, &cos);
+                }
+            }
+        });
+
+        // Append to the half-precision store, then expand this layer's history once for all heads.
+        let end = pos + n;
+        let base = l * kv_heads * ctx * hd;
+        let [ks, vs] = &mut self.kv;
+        let (ks, vs) = (Out::new(ks.as_u16_mut()), Out::new(vs.as_u16_mut()));
+        let [kf, vf] = &mut self.kv_f32;
+        let (kfo, vfo) = (Out::new(&mut *kf), Out::new(&mut *vf));
+        const SPAN: usize = 256;
+        let spans = end.div_ceil(SPAN);
+        pool.run(kv_heads * spans, |t| {
+            let (j, from) = (t / spans, t % spans * SPAN);
+            let to = (from + SPAN).min(end);
+            for (store, wide, new) in [(&ks, &kfo, &k), (&vs, &vfo, &v)] {
+                let at = (j * ctx + from) * hd;
+                let half: &mut [f16] = unsafe {
+                    let s = store.range(base + at, (to - from) * hd);
+                    std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut f16, s.len())
+                };
+                for p in from.max(pos)..to {
+                    let src = &new[((p - pos) * kv_heads + j) * hd..][..hd];
+                    half[(p - from) * hd..][..hd].convert_from_f32_slice(src);
+                }
+                half.convert_to_f32_slice(unsafe { wide.range(at, (to - from) * hd) });
+            }
+        });
+        let (kf, vf) = (&*kf, &*vf);
+
+        let mut out = vec![0.0; n * heads * hd];
+        let o = Out::new(&mut out);
+        let share = heads / kv_heads;
+        let scale = 1.0 / (hd as f32).sqrt();
+        // Work in tiles of tokens x positions, so that keys and values are read from the L1 cache
+        // instead of streaming the whole history from main memory for every token.
+        const TOKENS: usize = 32;
+        const TILE: usize = 32;
+        let chunks = n.div_ceil(TOKENS);
+        pool.run(chunks * heads, |t| {
+            let (first, j) = (t / heads * TOKENS, t % heads);
+            let m = TOKENS.min(n - first);
+            let at = j / share * ctx * hd;
+            let (keys, values) = (&kf[at..at + end * hd], &vf[at..at + end * hd]);
+            // Token `i` of this chunk sees positions 0..seen(i).
+            let seen = |i: usize| pos + first + i + 1;
+            let mut w = vec![0.0; m * end];
+            for from in (0..end).step_by(TILE) {
+                for i in 0..m {
+                    let q = &q[((first + i) * heads + j) * hd..][..hd];
+                    for p in from..(from + TILE).min(seen(i)) {
+                        w[i * end + p] = dot(q, &keys[p * hd..][..hd]) * scale;
+                    }
+                }
+            }
+            (0..m).for_each(|i| softmax(&mut w[i * end..][..seen(i)]));
+            for from in (0..end).step_by(TILE) {
+                for i in 0..m {
+                    let to = (from + TILE).min(seen(i));
+                    if from < to {
+                        let out = unsafe { o.range(((first + i) * heads + j) * hd, hd) };
+                        weighted_sum(out, &w[i * end + from..i * end + to], &values[from * hd..to * hd]);
+                    }
+                }
+            }
+        });
+        matmul(pool, &mut self.qbuf, &layer.o, &out)
+    }
+
+    fn moe(&mut self, l: usize, h: &[f32], x: &mut [f32], n: usize) -> Result<()> {
+        let Shape { dim: d, experts, experts_used: used, .. } = self.s;
+        let Ffn::Moe { router } = &self.layers[l].ffn else { unreachable!() };
+        let logits = matmul(&mut self.pool, &mut self.qbuf, router, h);
+
+        // uses[e] lists (token, slot, weight) for every token routed to expert e.
+        let mut uses: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; experts];
+        let mut order: Vec<usize> = Vec::with_capacity(experts);
+        for (t, row) in logits.chunks_exact(experts).enumerate() {
+            order.clear();
+            order.extend(0..experts);
+            order.select_nth_unstable_by(used - 1, |&a, &b| row[b].total_cmp(&row[a]));
+            // Weights are renormalized over the chosen experts, which equals a softmax over them.
+            let mut w: Vec<f32> = order[..used].iter().map(|&e| row[e]).collect();
+            softmax(&mut w);
+            for (k, (&e, w)) in order[..used].iter().zip(w).enumerate() {
+                uses[e].push((t, k, w));
+            }
+        }
+        let wanted: Vec<(usize, usize)> =
+            (0..experts).filter(|&e| !uses[e].is_empty()).map(|e| (l * experts + e, uses[e].len())).collect();
+
+        quantize_rows(&mut self.pool, &mut self.qbuf, h, d);
+        let (fmt, qh) = (self.formats[l], &self.qbuf[..]);
+        let results = Out::new(&mut self.moe_out[..n * used * d]);
+        // Pinning at most half the cache leaves the hotter half in place during big batches.
+        let window = (self.cache.window() / 2).max(used);
+        for group in wanted.chunks(window) {
+            let mut ready = self.cache.request(group)?;
+            let mut left = group.len();
+            while left > 0 {
+                if ready.is_empty() {
+                    ready = self.cache.wait(left)?;
+                }
+                left -= ready.len();
+                let cache = &self.cache;
+                let tasks: Vec<_> = ready
+                    .iter()
+                    .flat_map(|&id| {
+                        let parts = [0, 1, 2].map(|k| cache.part(id, k));
+                        uses[id % experts].chunks(16).map(move |c| (parts, c))
+                    })
+                    .collect();
+                self.pool.run(tasks.len(), |i| {
+                    let (parts, uses) = tasks[i];
+                    run_expert(fmt, parts, h, qh, d, uses, &results, used);
+                });
+                ready.clear();
+            }
+            self.cache.release(group);
+        }
+        let (moe_out, xo) = (&self.moe_out, Out::new(x));
+        self.pool.run(n, |t| {
+            let x = unsafe { xo.range(t * d, d) };
+            for r in moe_out[t * used * d..(t + 1) * used * d].chunks_exact(d) {
+                x.iter_mut().zip(r).for_each(|(x, r)| *x += r);
+            }
+        });
+        Ok(())
+    }
+}
+
+/// One expert (SwiGLU MLP) applied to a few tokens; weighted results go to `out[token][slot]`.
+#[allow(clippy::too_many_arguments)]
+fn run_expert(
+    f: ExpertFormat,
+    [gate, up, down]: [&[u8]; 3],
+    h: &[f32],
+    qh: &[Q8K],
+    d: usize,
+    uses: &[(usize, usize, f32)],
+    out: &Out<f32>,
+    used: usize,
+) {
+    let (m, w, qb) = (uses.len(), f.hidden, d / 256);
+    let project = |kind: Kind, data: &[u8]| {
+        let mut y = vec![0.0; m * w];
+        let mut col = vec![0.0; m];
+        for (r, row) in data.chunks_exact(kind.row_bytes(d)).enumerate() {
+            let x = |i: usize| &h[uses[i].0 * d..][..d];
+            let q = |i: usize| if kind == Kind::F32 { &[][..] } else { &qh[uses[i].0 * qb..][..qb] };
+            dot_rows(kind, row, x, q, &mut col);
+            col.iter().enumerate().for_each(|(i, v)| y[i * w + r] = *v);
+        }
+        y
+    };
+    let mut a = project(f.gate, gate);
+    let u = project(f.up, up);
+    swiglu(&mut a, &u);
+    let ab = w / 256;
+    let mut qa = vec![Q8K::ZERO; if f.down == Kind::F32 { 0 } else { m * ab }];
+    if f.down != Kind::F32 {
+        quantize_row(&a, &mut qa);
+    }
+    let mut col = vec![0.0; m];
+    for (r, row) in down.chunks_exact(f.down.row_bytes(w)).enumerate() {
+        let q = |i: usize| if f.down == Kind::F32 { &[][..] } else { &qa[i * ab..][..ab] };
+        dot_rows(f.down, row, |i| &a[i * w..][..w], q, &mut col);
+        for (v, &(t, k, weight)) in col.iter().zip(uses) {
+            // Each (token, slot) pair belongs to exactly one task.
+            unsafe { out.range((t * used + k) * d + r, 1)[0] = weight * v };
+        }
+    }
+}
+
+/// Quantize activation rows of width `w` into `buf`. Widths that no quantized matrix accepts are skipped.
+fn quantize_rows(pool: &mut Pool, buf: &mut Vec<Q8K>, x: &[f32], w: usize) {
+    if w % 256 != 0 {
+        return;
+    }
+    let blocks = x.len() / 256;
+    if buf.len() < blocks {
+        buf.resize(blocks, Q8K::ZERO);
+    }
+    let o = Out::new(&mut buf[..blocks]);
+    let per = w / 256;
+    pool.run(x.len() / w, |i| quantize_row(&x[i * w..(i + 1) * w], unsafe { o.range(i * per, per) }));
+}
+
+/// `x` holds rows of width `m.inp`; returns rows of width `m.out`.
+fn matmul(pool: &mut Pool, qbuf: &mut Vec<Q8K>, m: &Mat, x: &[f32]) -> Vec<f32> {
+    const ROWS: usize = 32;
+    let n = x.len() / m.inp;
+    let per = m.inp / 256;
+    if m.kind != Kind::F32 {
+        quantize_rows(pool, qbuf, x, m.inp);
+    }
+    let q = &qbuf[..];
+    let mut y = vec![0.0; n * m.out];
+    let o = Out::new(&mut y);
+    pool.run(m.out.div_ceil(ROWS), |c| {
+        // A few input rows at a time, so that they stay in the L1 cache.
+        const COLS: usize = 16;
+        let mut col = [0.0; COLS];
+        for from in (0..n).step_by(COLS) {
+            let col = &mut col[..COLS.min(n - from)];
+            for r in c * ROWS..((c + 1) * ROWS).min(m.out) {
+                let x = |i: usize| &x[(from + i) * m.inp..][..m.inp];
+                let q = |i: usize| if m.kind == Kind::F32 { &[][..] } else { &q[(from + i) * per..][..per] };
+                dot_rows(m.kind, m.row(r), x, q, col);
+                col.iter().enumerate().for_each(|(i, v)| unsafe { o.range((from + i) * m.out + r, 1)[0] = *v });
+            }
+        }
+    });
+    y
+}
+
+fn add(pool: &mut Pool, x: &mut [f32], y: &[f32], d: usize) {
+    let n = x.len() / d;
+    let o = Out::new(x);
+    pool.run(n, |i| {
+        let x = unsafe { o.range(i * d, d) };
+        x.iter_mut().zip(&y[i * d..(i + 1) * d]).for_each(|(x, y)| *x += y);
+    });
+}
+
+fn normed(pool: &mut Pool, x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let d = w.len();
+    let mut y = x.to_vec();
+    let o = Out::new(&mut y);
+    pool.run(x.len() / d, |i| rms_norm(unsafe { o.range(i * d, d) }, w, eps));
+    y
+}
+
+fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
+    let s = 1.0 / (dot(x, x) / x.len() as f32 + eps).sqrt();
+    x.iter_mut().zip(w).for_each(|(x, w)| *x *= s * w);
+}
+
+/// `out += sum of w[i] * rows[i]`, four rows per pass to save loads and stores of `out`.
+fn weighted_sum(out: &mut [f32], w: &[f32], rows: &[f32]) {
+    let d = out.len();
+    let (wc, rc) = (w.chunks_exact(4), rows.chunks_exact(4 * d));
+    let tail = wc.remainder().iter().zip(rc.remainder().chunks_exact(d));
+    for (w, r) in wc.zip(rc) {
+        let (ab, cd) = r.split_at(2 * d);
+        let ((a, b), (c, e)) = (ab.split_at(d), cd.split_at(d));
+        for ((((o, a), b), c), e) in out.iter_mut().zip(a).zip(b).zip(c).zip(e) {
+            *o = mul_add(w[3], *e, mul_add(w[2], *c, mul_add(w[1], *b, mul_add(w[0], *a, *o))));
+        }
+    }
+    for (w, r) in tail {
+        out.iter_mut().zip(r).for_each(|(o, r)| *o = mul_add(*w, *r, *o));
+    }
+}
+
+/// Rotary embedding pairing element `i` with `i + len/2`.
+fn rotate(x: &mut [f32], sin: &[f32], cos: &[f32]) {
+    let (a, b) = x.split_at_mut(sin.len());
+    for (((a, b), s), c) in a.iter_mut().zip(b).zip(sin).zip(cos) {
+        (*a, *b) = (*a * c - *b * s, *a * s + *b * c);
+    }
+}
+
+/// `a = silu(a) * b`
+fn swiglu(a: &mut [f32], b: &[f32]) {
+    a.iter_mut().zip(b).for_each(|(a, b)| *a = *a / (1.0 + exp(-*a)) * b);
+}
+
+fn softmax(x: &mut [f32]) {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    x.iter_mut().for_each(|v| *v = exp(*v - max));
+    let s = 1.0 / x.iter().sum::<f32>();
+    x.iter_mut().for_each(|v| *v *= s);
+}
+
+/// Branch-free e^x (relative error below 1e-6) that the compiler can vectorize.
+#[inline(always)]
+fn exp(x: f32) -> f32 {
+    let x = x.clamp(-87.0, 88.0);
+    let k = (x * std::f32::consts::LOG2_E + 12582912.0) - 12582912.0;
+    let r = x - k * 0.693_359_4 + k * 2.121_944_4e-4;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r / 720.0)))));
+    p * f32::from_bits(((k as i32 + 127) as u32) << 23)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn fast_exp_is_accurate() {
+        for i in -8700..8700 {
+            let x = i as f32 / 100.0;
+            assert!((exp(x) / x.exp() - 1.0).abs() < 2e-6, "{x}: {} vs {}", exp(x), x.exp());
+        }
+    }
+
+    /// Write a tiny random F32 MoE model so the whole path is testable without a download.
+    fn tiny(path: &Path) {
+        let (d, hidden, vocab, layers, experts) = (32usize, 24usize, 64usize, 3usize, 16usize);
+        let (mut head, mut data) = (vec![], vec![]);
+        let str = |o: &mut Vec<u8>, s: &str| {
+            o.extend((s.len() as u64).to_le_bytes());
+            o.extend(s.as_bytes());
+        };
+        let ints = [
+            ("embedding_length", d), ("block_count", layers), ("attention.head_count", 4),
+            ("attention.head_count_kv", 2), ("attention.key_length", 8), ("context_length", 256),
+            ("expert_count", experts), ("expert_used_count", 4), ("expert_feed_forward_length", hidden),
+        ];
+        let mut tensors = vec![
+            ("token_embd.weight".to_string(), vec![d, vocab]),
+            ("output.weight".to_string(), vec![d, vocab]),
+            ("output_norm.weight".to_string(), vec![d]),
+        ];
+        for l in 0..layers {
+            for (n, dims) in [
+                ("attn_norm", vec![d]), ("ffn_norm", vec![d]), ("attn_q", vec![d, 32]), ("attn_k", vec![d, 16]),
+                ("attn_v", vec![d, 16]), ("attn_output", vec![32, d]), ("attn_q_norm", vec![8]),
+                ("attn_k_norm", vec![8]), ("ffn_gate_inp", vec![d, experts]),
+                ("ffn_gate_exps", vec![d, hidden, experts]), ("ffn_up_exps", vec![d, hidden, experts]),
+                ("ffn_down_exps", vec![hidden, d, experts]),
+            ] {
+                tensors.push((format!("blk.{l}.{n}.weight"), dims));
+            }
+        }
+        head.extend(b"GGUF");
+        head.extend(3u32.to_le_bytes());
+        head.extend((tensors.len() as u64).to_le_bytes());
+        head.extend((ints.len() as u64 + 3).to_le_bytes());
+        str(&mut head, "general.architecture");
+        head.extend(8u32.to_le_bytes());
+        str(&mut head, "qwen3moe");
+        for (k, v) in ints {
+            str(&mut head, &format!("qwen3moe.{k}"));
+            head.extend(4u32.to_le_bytes());
+            head.extend((v as u32).to_le_bytes());
+        }
+        for (k, v) in [("rope.freq_base", 1e4f32), ("attention.layer_norm_rms_epsilon", 1e-6)] {
+            str(&mut head, &format!("qwen3moe.{k}"));
+            head.extend(6u32.to_le_bytes());
+            head.extend(v.to_le_bytes());
+        }
+        let mut seed = 1u32;
+        for (name, dims) in &tensors {
+            str(&mut head, name);
+            head.extend((dims.len() as u32).to_le_bytes());
+            dims.iter().for_each(|&x| head.extend((x as u64).to_le_bytes()));
+            head.extend(0u32.to_le_bytes());
+            head.extend((data.len() as u64).to_le_bytes());
+            for _ in 0..dims.iter().product::<usize>() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let r = (seed >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                data.extend((if name.contains("norm") { 1.0 + 0.1 * r } else { r }).to_le_bytes());
+            }
+            data.resize(data.len().next_multiple_of(32), 0);
+        }
+        head.resize(head.len().next_multiple_of(32), 0);
+        head.extend(data);
+        std::fs::write(path, head).unwrap();
+    }
+
+    fn load(path: &Path, threads: usize) -> Model {
+        let opt = Options { ram_bytes: 400 << 20, ctx: 128, threads, io_threads: 3, half_life: 16.0 };
+        Model::load(Gguf::open(path).unwrap(), &opt).unwrap()
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("llmfi-{name}-{}.gguf", std::process::id()))
+    }
+
+    #[test]
+    fn output_does_not_depend_on_cache_size_batching_or_threads() {
+        let path = temp("tiny");
+        tiny(&path);
+        let tokens: Vec<u32> = (0..60).map(|i| (i * 13 + 5) % 64).collect();
+        let want = load(&path, 1).forward(&tokens, 0, true).unwrap();
+        assert!(want.iter().all(|v| v.is_finite()));
+
+        let mut m = load(&path, 4);
+        // Shrink the cache to the minimum: 8 of 48 experts.
+        let cap = m.cache.largest() * 8;
+        m.cache.set_cap(cap);
+        let mut got = vec![];
+        for (i, t) in tokens.iter().enumerate() {
+            got = m.forward(&[*t], i, true).unwrap();
+            assert!(m.cache.used() <= cap);
+        }
+        assert!(m.cache.stats.misses > 48, "the small cache should have evicted");
+        for (a, b) in want.iter().zip(&got) {
+            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn too_small_a_budget_is_refused() {
+        let path = temp("small");
+        tiny(&path);
+        let opt = Options { ram_bytes: 1 << 20, ctx: 128, threads: 1, io_threads: 1, half_life: 16.0 };
+        assert!(Model::load(Gguf::open(&path).unwrap(), &opt).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+}

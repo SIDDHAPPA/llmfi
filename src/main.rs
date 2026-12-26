@@ -1,0 +1,164 @@
+mod buf;
+mod cache;
+mod engine;
+mod gguf;
+mod mem;
+mod model;
+mod pool;
+mod quant;
+mod server;
+mod tokenizer;
+
+use anyhow::{ensure, Result};
+use clap::{Args, Parser, Subcommand};
+use engine::{Engine, Params};
+use model::{Model, Options};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokenizer::{Message, Tokenizer};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args)]
+struct ModelArgs {
+    /// Path to a Qwen3 or Qwen3-MoE GGUF file
+    #[arg(short, long, env = "LLMFI_MODEL")]
+    model: PathBuf,
+    /// Hard limit for the whole process, in GB (10^9 bytes)
+    #[arg(long, default_value_t = 5.0)]
+    ram_gb: f64,
+    /// Context length in tokens; the KV cache for it comes out of the RAM limit
+    #[arg(long, default_value_t = 4096)]
+    ctx: usize,
+    /// Compute threads [default: all cores]
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Parallel SSD reads
+    #[arg(long, default_value_t = 8)]
+    io_threads: usize,
+    /// Tokens after which a past use of an expert counts half
+    #[arg(long, default_value_t = 64.0)]
+    half_life: f32,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start the OpenAI-compatible HTTP server
+    Serve {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: SocketAddr,
+        /// Require this bearer token
+        #[arg(long, env = "LLMFI_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+    },
+    /// Answer one prompt in the terminal
+    Run {
+        #[command(flatten)]
+        m: ModelArgs,
+        prompt: String,
+        #[arg(short, long, default_value_t = 512)]
+        n: usize,
+        #[arg(long, default_value_t = 0.7)]
+        temperature: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Continue the text as is, without the chat template
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Print token ids and the ten most likely next tokens as JSON (for checking against other engines)
+    Inspect {
+        #[command(flatten)]
+        m: ModelArgs,
+        /// Raw prompts, processed one after another
+        prompts: Vec<String>,
+    },
+}
+
+fn load(a: &ModelArgs) -> Result<Engine> {
+    ensure!(a.ram_gb.is_finite() && a.ram_gb > 0.0, "--ram-gb must be positive");
+    ensure!(a.half_life > 0.0, "--half-life must be positive");
+    let mut g = gguf::Gguf::open(&a.model)?;
+    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+    g.meta.retain(|k, _| !k.starts_with("tokenizer."));
+    let opt = Options {
+        ram_bytes: (a.ram_gb * 1e9) as usize,
+        ctx: a.ctx,
+        threads: a.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
+        io_threads: a.io_threads,
+        half_life: a.half_life,
+    };
+    let model = Model::load(g, &opt)?;
+    ensure!(tok.vocab() <= model.vocab, "tokenizer is larger than the embedding table");
+    let gb = |b: usize| b as f64 / 1e9;
+    let p = model.plan;
+    eprintln!(
+        "{:.1}B parameters, limit {:.2} GB = weights {:.2} + KV {:.2} + working {:.2} + expert cache {:.2} (of {:.2} GB on SSD)",
+        model.parameters as f64 / 1e9,
+        gb(p.limit), gb(p.weights), gb(p.kv_cache), gb(p.scratch + p.reserve), gb(p.expert_cache), gb(p.experts_on_disk)
+    );
+    Ok(Engine::new(model, tok))
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Serve { m, addr, api_key } => {
+            ensure!(api_key.as_deref() != Some(""), "the API key must not be empty");
+            if !addr.ip().is_loopback() && api_key.is_none() {
+                eprintln!("warning: listening on {addr} without --api-key; anyone on the network can use it");
+            }
+            let engine = load(&m)?;
+            let model_id = m.model.file_stem().map_or("model".into(), |s| s.to_string_lossy().into_owned());
+            server::serve(engine, server::Config { addr, model_id, api_key })
+        }
+        Cmd::Run { m, prompt, n, temperature, seed, raw } => {
+            let mut e = load(&m)?;
+            let mut ids = vec![];
+            if raw {
+                e.tok.encode_with_special(&prompt, &mut ids);
+            } else {
+                ids = e.tok.chat(&[Message { role: "user".into(), content: prompt }]);
+            }
+            let p = Params {
+                max_tokens: n, temperature, top_p: 0.8, top_k: 20,
+                presence_penalty: 0.0, frequency_penalty: 0.0, seed, stop: vec![],
+            };
+            let (_, t) = e.generate(&ids, &p, &|| true, &mut |s| {
+                print!("{s}");
+                std::io::stdout().flush().is_ok()
+            })?;
+            println!();
+            let (now, peak) = mem::usage();
+            eprintln!(
+                "prompt {} tokens in {:.2}s | {} tokens at {:.1} tok/s | expert hits {:.0}% | read {:.1} GB | memory {:.2} GB, peak {:.2} GB",
+                t.prompt_tokens, t.prompt_seconds, t.completion_tokens, t.tokens_per_second,
+                t.expert_hit_rate * 100.0, t.gb_read, now as f64 / 1e9, peak as f64 / 1e9
+            );
+            Ok(())
+        }
+        Cmd::Inspect { m, prompts } => {
+            let mut e = load(&m)?;
+            for p in prompts {
+                let mut ids = vec![];
+                e.tok.encode_with_special(&p, &mut ids);
+                let Some((l, _)) = e.prompt(&ids, &|| true)? else { continue };
+                let max = l.iter().copied().fold(f32::MIN, f32::max);
+                let norm = max + l.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
+                let mut top: Vec<usize> = (0..l.len()).collect();
+                top.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                let top: Vec<_> = top[..10].iter().map(|&i| (i, l[i] - norm)).collect();
+                println!("{}", serde_json::json!({"tokens": ids, "top": top}));
+            }
+            Ok(())
+        }
+    }
+}

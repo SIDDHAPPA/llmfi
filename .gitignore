@@ -1,0 +1,6 @@
+/target
+/models
+*.gguf
+.env
+.DS_Store
+__pycache__/
