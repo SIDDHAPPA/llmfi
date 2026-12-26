@@ -1,7 +1,7 @@
 # llmfi
 
 Run a **30-billion-parameter LLM in under 5 GB of RAM** and call it through an OpenAI-compatible API.
-Written in Rust, no Python needed at run time. On Apple silicon the GPU reads long prompts; everything else runs on
+It also runs gpt-oss-20b, Llama, Gemma and [other open models](#supported-models). Written in Rust, no Python needed at run time. On Apple silicon the GPU reads long prompts; everything else runs on
 the CPU, and so does all of it on other machines.
 
 Measured on a MacBook with an Apple M5 and 24 GB of RAM, using Qwen3-30B-A3B-Instruct-2507 (Q4_K_M, 18.6 GB file):
@@ -77,7 +77,7 @@ each layer has 128 "experts" and a token uses only 8 of them.
 - **Loading ahead:** while a layer computes, the experts that the next layer will probably need are already being read.
   A wrong guess only costs time; the output is the same.
 
-Prompts of 32 tokens or more go to the GPU on Apple silicon, except with Q8_0 files. It should work
+Prompts of 32 tokens or more go to the GPU on Apple silicon. It should work
 from the M1 on, but only an M5 was tested. CPU and GPU share
 memory, so experts are used where the SSD read put them. Up to 4,096 tokens are processed in one pass, which reads each
 expert once, and the next layer's experts load while the current layer is computed. The working memory for this
@@ -86,7 +86,8 @@ expert once, and the next layer's experts load while the current layer is comput
 The limit covers the whole process and is planned before anything loads; if it cannot be met, llmfi refuses to
 start. Reads bypass the operating system's file cache, so RAM is not used up behind the scenes.
 
-Ordinary (dense) models use every weight for every token and do not benefit. Pick a MoE model.
+Ordinary (dense) models use every weight for every token and do not benefit. Pick a MoE model from the
+[list](#supported-models).
 
 ## Set up
 
@@ -189,7 +190,8 @@ prompts are read in smaller parts while others write, so rounding may differ sli
 | `GET /health` | Liveness; never needs a key |
 
 Supported parameters: `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `presence_penalty`,
-`frequency_penalty`, `stream`, `tools`, `tool_choice`, `parallel_tool_calls`. Not supported: images, `n` above 1,
+`frequency_penalty`, `stream`, `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning_effort`,
+`chat_template_kwargs`. Not supported: images, `n` above 1,
 `response_format`.
 
 ### Options
@@ -211,11 +213,40 @@ wait in a queue.
 
 ## Supported models
 
-GGUF files with architecture `qwen3moe` (Qwen3-30B-A3B, including Instruct-2507 and Coder) or `qwen3` (dense, must
-fit in RAM), quantized with Q3_K, Q4_K, Q5_K, Q6_K or Q8_0 tensors. Only Q4_K_M and Q3_K_M files of
-Qwen3-30B-A3B-Instruct-2507 and Qwen3-0.6B have actually been run.
+llmfi runs GGUF files of these model families. Each was compared with llama.cpp on the file named here:
 
-The dot-product kernels are hand-optimized for ARM, except Q5_K and Q8_0. x86 uses portable code: correct, but slower and not benchmarked.
+| Family | Architecture in the file | Checked with |
+|---|---|---|
+| Qwen3 MoE, Qwen3 | `qwen3moe`, `qwen3` | Qwen3-30B-A3B-Instruct-2507, Qwen3-0.6B |
+| gpt-oss | `gpt-oss` | gpt-oss-20b |
+| Granite 3 MoE, Granite 3 | `granitemoe`, `granite` | Granite-3.1-1B-A400M (MoE) |
+| Llama 3, Mistral, Mixtral | `llama` | Llama-3.2-1B |
+| Gemma 3 | `gemma3` | Gemma-3-1B |
+| Qwen2.5 | `qwen2` | Qwen2.5-0.5B |
+| OLMoE | `olmoe` | not run |
+
+gpt-oss-20b (11.6 GB file) writes 14 tokens/s with `--ram-gb 5` (peak 4.89 GB) and 10–12 tokens/s with `--ram-gb 3`
+(peak 2.89 GB); 100-token answers on the same Mac, two runs each.
+
+```bash
+curl -L -C - -o models/gpt-oss-20b.gguf https://huggingface.co/unsloth/gpt-oss-20b-GGUF/resolve/main/gpt-oss-20b-Q4_K_M.gguf
+```
+
+Sizes and family members not named in the last column should work but were not run, and neither were Mistral and Mixtral.
+
+**The memory saving needs a MoE model** (Qwen3 MoE, gpt-oss, Granite MoE, Mixtral, OLMoE). The others are dense: they
+run, but must fit in `--ram-gb` completely.
+
+No program runs literally every model. Anything else, such as DeepSeek, GLM, Phi, Gemma 4, or models with images or
+sound, is refused with a message that says what is missing, instead of giving wrong answers.
+
+The chat layout comes from the template inside the file. Tool calling works with Qwen and gpt-oss; other models refuse
+`tools`. gpt-oss thinks before it answers: its thoughts arrive as `reasoning_content`, and `reasoning_effort`
+(`low`, `medium`, `high`) sets how much. Other template settings can be passed as `chat_template_kwargs`.
+
+Tensors may be Q3_K, Q4_K, Q5_K, Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, F16, BF16 or F32. The kernels are
+hand-optimized for ARM. x86 uses portable code: correct, but slower and not benchmarked. Gemma 3 1B reads prompts on
+the CPU, because its attention heads are larger than the GPU code handles.
 
 ## Checks
 
@@ -226,10 +257,14 @@ python3 scripts/compare.py   models/x.gguf    # against llama.cpp (needs llama-s
 python3 scripts/parallel.py  models/x.gguf    # speed with several requests at once
 ```
 
-For both formats, token ids match llama.cpp on all seven test prompts and, for chats with and without tools, on three more. So does the most likely next token, except for one prompt on
-the 4-bit 30B model where two candidates are practically tied and rounding decides. With activations kept in floating point on both sides, log-probabilities agree within 0.07
-(`scripts/spread.py`, 0.6B model). In normal use, 8-bit rounding shifts them by up to about 0.9, similar to the spread between
-llama.cpp's own backends.
+`compare.py` checks the token ids, the most likely next token and its probability on eight prompts of up to about
+2,000 tokens, and the token ids of chats with and without tools. It passes for every file named under
+[supported models](#supported-models). Log-probabilities differ by up to about 0.9 because of 8-bit rounding, similar
+to the spread between llama.cpp's own backends; with activations kept in floating point on both sides, they agree
+within 0.07 (`scripts/spread.py`, Qwen3-0.6B).
+
+One more test compares over 30,000 tokens of code, emoji and mixed scripts per model file with `llama-tokenize`:
+`cargo test --release llama_cpp -- --ignored`.
 
 ## License
 

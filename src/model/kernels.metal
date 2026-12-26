@@ -18,12 +18,61 @@ inline float f16(device const uchar *p) { return float(as_type<half>(uchar2(p[0]
 
 inline int block_bytes() { return KIND == 11 ? 110 : KIND == 12 ? 144 : KIND == 13 ? 176 : 210; }
 
+// Twice the value of each 4-bit float.
+constant char MXFP4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// The same as weights16, for formats with blocks of 32 weights.
+inline half4x4 small16(device const uchar *row, int col) {
+    const int bytes = KIND == 2 ? 18 : KIND == 3 ? 20 : KIND == 6 ? 22 : KIND == 7 ? 24 : KIND == 8 ? 34 : 17;
+    device const uchar *b = row + (col / 32) * bytes;
+    const int h = (col % 32) / 16; // half of the block
+    half4x4 r;
+    if (KIND == 8) {
+        const float scale = f16(b);
+        const uint4 q = words(b + 2 + h * 16);
+        for (int i = 0; i < 4; i++) r[i] = half4(float4(as_type<char4>(q[i])) * scale);
+        return r;
+    }
+    const uint4 q = (words(b + bytes - 16) >> (h * 4)) & 0x0f0f0f0fu;
+    if (KIND == 39) {
+        const float scale = ldexp(1.0f, int(b[0]) - 128);
+        for (int i = 0; i < 4; i++) {
+            const uchar4 c = as_type<uchar4>(q[i]);
+            r[i] = half4(float4(MXFP4[c.x], MXFP4[c.y], MXFP4[c.z], MXFP4[c.w]) * scale);
+        }
+        return r;
+    }
+    const float scale = f16(b);
+    const float base = KIND == 3 || KIND == 7 ? f16(b + 2) : scale * (KIND == 2 ? -8.0f : -16.0f);
+    uint high = 0;
+    if (KIND == 6 || KIND == 7) {
+        device const uchar *p = b + (KIND == 6 ? 2 : 4) + h * 2;
+        high = p[0] | (uint(p[1]) << 8);
+    }
+    for (int i = 0; i < 4; i++) {
+        const uint4 top = ((uint4(high) >> (uint4(0, 1, 2, 3) + i * 4)) & 1u) << 4;
+        r[i] = half4((float4(as_type<uchar4>(q[i])) + float4(top)) * scale + base);
+    }
+    return r;
+}
+
 // Weights col .. col+16 of one row, for col a multiple of 16.
 inline half4x4 weights16(device const uchar *row, int col) {
     if (KIND == 0) {
         device const packed_float4 *f = (device const packed_float4 *)(row + col * 4);
         return half4x4(half4(float4(f[0])), half4(float4(f[1])), half4(float4(f[2])), half4(float4(f[3])));
     }
+    if (KIND == 1) {
+        device const packed_half4 *f = (device const packed_half4 *)(row + col * 2);
+        return half4x4(half4(f[0]), half4(f[1]), half4(f[2]), half4(f[3]));
+    }
+    if (KIND == 30) {
+        device const packed_ushort4 *f = (device const packed_ushort4 *)(row + col * 2);
+        half4x4 r;
+        for (int i = 0; i < 4; i++) r[i] = half4(as_type<float4>(uint4(ushort4(f[i])) << 16));
+        return r;
+    }
+    if (KIND < 11 || KIND == 39) return small16(row, col);
     device const uchar *b = row + (col / 256) * block_bytes();
     const int g = (col % 256) / 16, h = (g & 1) * 16, j = g >> 1; // j: group of 32 weights
     float scale, base;
@@ -114,16 +163,26 @@ kernel void mul_mm(device const uchar *w [[buffer(0)]], device const float *x [[
     }
 }
 
-// g = silu(g) * u
-kernel void swiglu(device float *g [[buffer(0)]], device const float *u [[buffer(1)]],
-                   uint i [[thread_position_in_grid]]) {
-    g[i] = g[i] / (1.0f + exp(-g[i])) * u[i];
+// g = silu(g) * u (KIND 0), gelu(g) * u (KIND 1) or the clipped variant of gpt-oss (KIND 2)
+kernel void glu(device float *g [[buffer(0)]], device const float *u [[buffer(1)]],
+                device const float *gb [[buffer(2)]], device const float *ub [[buffer(3)]],
+                constant uint &width [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    float v = g[i], w = u[i];
+    if (width > 0) {
+        v += gb[i % width];
+        w += ub[i % width];
+    }
+    if (KIND == 1) g[i] = 0.5f * v * (1.0f + tanh(clamp(0.7978846f * (v + 0.044715f * v * v * v), -20.0f, 20.0f))) * w;
+    else if (KIND == 2) {
+        v = min(v, 7.0f);
+        g[i] = v / (1.0f + exp(-1.702f * v)) * (clamp(w, -7.0f, 7.0f) + 1.0f);
+    } else g[i] = v / (1.0f + exp(-v)) * w;
 }
 
 // ---- causal attention with shared key/value heads ----
 
 struct Attention {
-    uint heads, share, ctx, pos, n;
+    uint heads, share, ctx, pos, n, window, sinks;
 };
 
 // Copy rows from .. from+32 of width HD into a tile; rows past `end` become zero.
@@ -138,7 +197,7 @@ constant uint QUERIES = 64, KEYS = 32;
 
 kernel void attention(device const float *q [[buffer(0)]], device const half *keys [[buffer(1)]],
                       device const half *values [[buffer(2)]], device float *out [[buffer(3)]],
-                      constant Attention &a [[buffer(4)]], threadgroup half *kv [[threadgroup(0)]],
+                      constant Attention &a [[buffer(4)]], constant float *sinks [[buffer(5)]], threadgroup half *kv [[threadgroup(0)]],
                       threadgroup float *sc [[threadgroup(1)]], threadgroup float *tmp [[threadgroup(2)]],
                       uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -166,7 +225,8 @@ kernel void attention(device const float *q [[buffer(0)]], device const half *ke
     const uint r = lane / 4, c0 = (lane % 4) * 8; // this thread's query, and first of 8 keys
     threadgroup float *mine = sc + sg * 16 * KEYS, *D = tmp + sg * 64;
     const float scale = 1.0f / sqrt(float(HD)), none = -1e30f;
-    float2 top = none, sum = 0.0f;
+    // A sink takes part like a key at the start whose value is zero.
+    float2 top = a.sinks ? sinks[head] : none, sum = a.sinks ? 1.0f : 0.0f;
 
     for (uint b = 0; b < min(a.pos + first + QUERIES, end); b += KEYS) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -194,7 +254,8 @@ kernel void attention(device const float *q [[buffer(0)]], device const half *ke
             threadgroup float *row = mine + (i * 8 + r) * KEYS + c0;
             float s[8], m = none;
             for (uint c = 0; c < 8; c++) {
-                s[c] = b + c0 + c <= me ? row[c] * scale : none;
+                const uint key = b + c0 + c;
+                s[c] = key <= me && key + a.window > me ? row[c] * scale : none;
                 m = max(m, s[c]);
             }
             const float now = max(top[i], quad_max(m));

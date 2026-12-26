@@ -3,8 +3,8 @@
 
 use crate::engine::{Engine, Finish, Job, Params, Timing, Update};
 use crate::mem;
-use crate::tokenizer::{Message, Tokenizer};
-use crate::tools::{to_json, Parser, Piece};
+use crate::tokenizer::{Format, Tokenizer};
+use crate::tools::{Parser, Piece};
 use anyhow::{Context, Result};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -191,6 +191,9 @@ struct ChatRequest {
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
     parallel_tool_calls: Option<bool>,
+    reasoning_effort: Option<String>,
+    /// More variables for the model's chat template, such as `enable_thinking`.
+    chat_template_kwargs: Option<Map<String, Value>>,
     #[serde(flatten)]
     common: Common,
 }
@@ -199,7 +202,10 @@ struct ChatRequest {
 struct ChatMessage {
     role: String,
     content: Option<Content>,
+    reasoning_content: Option<String>,
     tool_calls: Option<Vec<Value>>,
+    tool_call_id: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -236,7 +242,7 @@ impl Common {
         let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         Ok(Params {
             max_tokens: self.max_completion_tokens.or(self.max_tokens).unwrap_or(usize::MAX),
-            // Defaults recommended for Qwen3 instruct models.
+            // Defaults recommended for Qwen3 instruct models, and reasonable for others.
             temperature: range("temperature", self.temperature, 0.7, 0.0, 2.0)?,
             top_p: range("top_p", self.top_p, 0.8, 0.0, 1.0)?,
             top_k: self.top_k.unwrap_or(20),
@@ -287,30 +293,51 @@ fn chat_prompt(tok: &Tokenizer, req: ChatRequest) -> Result<(Vec<u32>, Option<To
         };
         let calls = m.tool_calls.unwrap_or_default().iter().map(past_call).collect::<Option<_>>();
         let calls = calls.ok_or_else(|| bad("tool_calls need a function with a name and JSON arguments"))?;
-        messages.push(Message { role: role.into(), content, calls });
+        let calls: Vec<Value> = calls;
+        let mut message = json!({"role": role, "content": content});
+        if !calls.is_empty() {
+            message["tool_calls"] = json!(calls);
+        }
+        for (k, v) in [("tool_call_id", m.tool_call_id), ("name", m.name)] {
+            v.into_iter().for_each(|v| message[k] = json!(v));
+        }
+        if let Some(t) = m.reasoning_content {
+            // gpt-oss refuses messages with both an answer and thoughts; it only needs those before calls.
+            match tok.format {
+                Format::Harmony if calls.is_empty() || !content.is_empty() => {}
+                Format::Harmony => message["thinking"] = json!(t),
+                _ => message["reasoning_content"] = json!(t),
+            }
+        }
+        messages.push(message);
     }
     let tools = Tools::new(tok, req.tools.unwrap_or_default(), req.tool_choice, req.parallel_tool_calls)?;
-    let mut prompt = tok.chat(&messages, tools.as_ref().map_or(&[], |t| &t.list));
+    let mut more = req.chat_template_kwargs.unwrap_or_default();
+    if let Some(e) = req.reasoning_effort {
+        more.insert("reasoning_effort".into(), json!(e));
+    }
+    let list = tools.as_ref().map_or(&[][..], |t| &t.list);
+    let mut prompt = tok.chat(&messages, list, more).map_err(|e| bad(e.to_string()))?;
     if let Some(t) = &tools {
         tok.encode_with_special(&t.start, &mut prompt);
     }
     Ok((prompt, tools, req.common))
 }
 
-/// Name and arguments of a call in an earlier assistant message.
-fn past_call(c: &Value) -> Option<(String, String)> {
+/// A call in an earlier assistant message, with its arguments as an object.
+fn past_call(c: &Value) -> Option<Value> {
     let f = c.get("function")?;
     let arguments = match f.get("arguments")? {
-        Value::String(s) if s.trim().is_empty() => "{}".into(),
-        Value::String(s) => serde_json::from_str::<Value>(s).ok().map(|_| s.clone())?,
-        v => to_json(v),
+        Value::String(s) if s.trim().is_empty() => json!({}),
+        Value::String(s) => serde_json::from_str(s).ok()?,
+        v => v.clone(),
     };
-    Some((f.get("name")?.as_str()?.into(), arguments))
+    let name = f.get("name")?.as_str()?;
+    Some(json!({"id": c["id"], "type": "function", "function": {"name": name, "arguments": arguments}}))
 }
 
 struct Tools {
-    /// JSON of each tool.
-    list: Vec<String>,
+    list: Vec<Value>,
     /// What the answer has to begin with, to force a call.
     start: String,
     one_call: bool,
@@ -330,20 +357,26 @@ impl Tools {
             (Some("none"), _) => return Ok(None),
             (Some("auto"), _) => String::new(),
             _ if choice.is_null() => String::new(),
-            (Some("required"), _) if !names.is_empty() => "<tool_call>\n{\"name\": \"".into(),
+            (Some("required"), _) if !names.is_empty() => match tok.format {
+                Format::Harmony => "<|channel|>commentary to=functions.".into(),
+                _ => "<tool_call>\n{\"name\": \"".into(),
+            },
             (None, Some(n)) if names.contains(&n) => {
                 one_call = true;
-                format!("<tool_call>\n{{\"name\": {}, \"arguments\": ", json!(n))
+                match tok.format {
+                    Format::Harmony => format!("<|channel|>commentary to=functions.{n} <|constrain|>json<|message|>"),
+                    _ => format!("<tool_call>\n{{\"name\": {}, \"arguments\": ", json!(n)),
+                }
             }
             _ => return Err(bad("tool_choice must be none, auto, required or one of the tools")),
         };
         if tools.is_empty() {
             return Ok(None);
         }
-        if !tok.tools {
-            return Err(bad("this model does not use the supported tool call format"));
+        if tok.format == Format::Plain {
+            return Err(bad("tools are supported only for models that use the Qwen or gpt-oss call format"));
         }
-        Ok(Some(Self { list: tools.iter().map(to_json).collect(), start, one_call }))
+        Ok(Some(Self { list: tools, start, one_call }))
     }
 }
 
@@ -359,6 +392,7 @@ impl Answer {
         new.into_iter()
             .map(|p| match p {
                 Piece::Text(t) => Part::Text(t),
+                Piece::Thought(t) => Part::Thought(t),
                 Piece::Call { name, arguments } => {
                     self.calls += 1;
                     let id = format!("call_{}_{}", self.id, self.calls);
@@ -391,6 +425,7 @@ impl Answer {
 
 enum Part {
     Text(String),
+    Thought(String),
     Call(Value),
 }
 
@@ -399,8 +434,10 @@ async fn completions(
     body: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(req) = body.map_err(|e| ApiError(e.status(), e.body_text()))?;
-    let mut prompt = vec![];
-    app.tok.encode_with_special(&req.prompt, &mut prompt);
+    if req.prompt.is_empty() {
+        return Err(bad("prompt must not be empty"));
+    }
+    let prompt = app.tok.prompt(&req.prompt);
     respond(app, prompt, req.common, false, None).await
 }
 
@@ -424,7 +461,9 @@ async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool, tools: 
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let number = format!("{created}-{}", app.ids.fetch_add(1, Relaxed));
     let id = format!("{}-{number}", if chat { "chatcmpl" } else { "cmpl" });
-    let mut answer = Answer { parser: tools.map(|t| Parser::new(&t.start)), calls: 0, id: number };
+    let format = app.tok.format;
+    let start = tools.map(|t| t.start).or((chat && format == Format::Harmony).then(String::new));
+    let mut answer = Answer { parser: start.map(|s| Parser::new(format, &s)), calls: 0, id: number };
     let object = match (chat, common.stream) {
         (true, true) => "chat.completion.chunk",
         (true, false) => "chat.completion",
@@ -433,11 +472,12 @@ async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool, tools: 
     let envelope = json!({"id": id, "object": object, "created": created, "model": &*app.model_id});
 
     if !common.stream {
-        let (mut text, mut calls) = (String::new(), vec![]);
+        let (mut text, mut thought, mut calls) = (String::new(), String::new(), vec![]);
         let mut add = |parts: Vec<Part>| {
             for p in parts {
                 match p {
                     Part::Text(t) => text.push_str(&t),
+                    Part::Thought(t) => thought.push_str(&t),
                     Part::Call(c) => calls.push(c),
                 }
             }
@@ -450,6 +490,9 @@ async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool, tools: 
                     let mut r = envelope;
                     r["choices"] = if chat {
                         let mut m = json!({"role": "assistant", "content": text});
+                        if !thought.is_empty() {
+                            m["reasoning_content"] = json!(thought);
+                        }
                         if !calls.is_empty() {
                             m["tool_calls"] = json!(calls);
                             if text.is_empty() {
@@ -483,6 +526,7 @@ async fn respond(app: App, prompt: Vec<u32>, common: Common, chat: bool, tools: 
         let mut send = |parts: Vec<Part>, before: usize| -> Vec<String> {
             let one = |p| match p {
                 Part::Text(t) => chunk(if chat { json!({"content": t}) } else { json!(t) }, None).to_string(),
+                Part::Thought(t) => chunk(json!({"reasoning_content": t}), None).to_string(),
                 Part::Call(mut c) => {
                     c["index"] = json!(before + sent);
                     sent += 1;

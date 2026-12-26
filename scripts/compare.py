@@ -11,6 +11,7 @@ PROMPTS = [
     "I'm sure they'll say it's 12345.67 €!  \n\n\t Next   line\r\n",
     "नमस्ते, आप कैसे हैं? ಕನ್ನಡ 你好，世界 🙂 naïve Ünïcode",
     "<|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n",
+    "HTTPServer's getURLFor(x1234567) camelCase ÉCOLE  don't WE'LL <b>a</b> \r\n\r\n   - item//path///",
     "Once upon a time, " + "the quick brown fox jumps over the lazy dog, and " * 70 + "then the",
     # Long and varied: exercises the GPU path and most experts.
     open("src/cache.rs").read()[:7000] + "\n// In short, this file",
@@ -50,6 +51,12 @@ def post(path, body):
     return json.load(urllib.request.urlopen(req, timeout=300))
 
 
+def tokenize(text):
+    ids = post("/tokenize", {"content": text, "add_special": True, "parse_special": True})["tokens"]
+    # Some templates write the first token themselves.
+    return ids[1:] if ids[0] == ids[1] else ids
+
+
 a = argparse.ArgumentParser()
 a.add_argument("model")
 a.add_argument("--ram-gb", default="5")
@@ -74,11 +81,15 @@ try:
             time.sleep(0.5)
     ok = True
     for prompt, o in zip(PROMPTS, ours):
-        ids = post("/tokenize", {"content": prompt, "add_special": False, "parse_special": True})["tokens"]
-        r = post("/completion", {"prompt": ids, "n_predict": 1, "temperature": 0, "n_probs": 10})
-        ref = {t["id"]: t["logprob"] for t in r["completion_probabilities"][0]["top_logprobs"]}
+        ids = tokenize(prompt)
+        r = post("/completion", {"prompt": ids, "n_predict": 1, "temperature": 0, "n_probs": 10, "return_tokens": True})
         mine = dict(map(tuple, o["top"]))
-        diff = max(abs(mine[i] - ref[i]) for i in ref if i in mine and ref[i] > -5)
+        if "completion_probabilities" in r:
+            ref = {t["id"]: t["logprob"] for t in r["completion_probabilities"][0]["top_logprobs"]}
+        else:
+            # Not told for the end of the text or a part of a character; then only the choice is compared.
+            ref = {r["tokens"][0]: max(mine.values())}
+        diff = max(abs(mine[i] - ref[i]) for i in ref if i in mine and ref[i] > -5) if mine.keys() & ref.keys() else 99
         same_ids = ids == o["tokens"]
         # How much less likely llama.cpp finds our top token than its own; small gaps are ties.
         gap = max(ref.values()) - ref.get(o["top"][0][0], -99)
@@ -88,13 +99,18 @@ try:
         print(f"tokens {len(ids):4} ids {'same' if same_ids else 'DIFFER'} | top-1 {'DIFFER' if not same_top else 'tie ' if gap else 'same'} "
               f"| max logprob difference {diff:.3f} | {prompt[:32]!r}")
     for chat, line in zip(CHATS, chats):
+        line = json.loads(line)
+        if "error" in line:
+            print(f"chat with {len(chat.get('tools', []))} tools refused: {line['error']}")
+            ok &= "tools" in chat
+            continue
         text = post("/apply-template", chat)["prompt"]
-        ids = post("/tokenize", {"content": text, "add_special": False, "parse_special": True})["tokens"]
-        same = ids == json.loads(line)["tokens"]
+        ids = tokenize(text)
+        same = ids == line["tokens"]
         ok &= same
         print(f"tokens {len(ids):4} ids {'same' if same else 'DIFFER'} | chat with {len(chat.get('tools', []))} tools")
         if not same:
-            print(text, ids, json.loads(line)["tokens"], sep="\n")
+            print(text, ids, line["tokens"], sep="\n")
     print("PASS" if ok else "FAIL")
 finally:
     srv.terminate()

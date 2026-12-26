@@ -6,12 +6,16 @@ license = "MIT"
 description = "Serve 30B-class Mixture-of-Experts LLMs under a fixed RAM budget by streaming experts from SSD"
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+fancy-regex = "0.14"
 futures-util = "0.3"
 half = "2"
 libc = "0.2"
+minijinja = { version = "2", features = ["fuel", "loader", "json", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }

@@ -30,7 +30,7 @@ pub struct Metal {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     mul_mm: Vec<(Kind, Pipeline)>,
-    swiglu: Pipeline,
+    glu: Pipeline,
     attention: Pipeline,
 }
 
@@ -116,6 +116,8 @@ struct LayerBufs {
     o: Buffer,
     /// Router, or gate, up and down of a dense layer.
     ffn: Vec<Buffer>,
+    /// Of the experts' gate and up.
+    bias: Option<[Buffer; 2]>,
 }
 
 #[repr(C)]
@@ -134,16 +136,25 @@ struct AttentionArgs {
     ctx: u32,
     pos: u32,
     n: u32,
+    window: u32,
+    sinks: u32,
 }
 
-fn ggml_type(k: Kind) -> Option<i32> {
+fn ggml_type(k: Kind) -> i32 {
     match k {
-        Kind::F32 => Some(0),
-        Kind::Q3K => Some(11),
-        Kind::Q4K => Some(12),
-        Kind::Q5K => Some(13),
-        Kind::Q6K => Some(14),
-        Kind::Q8_0 => None,
+        Kind::F32 => 0,
+        Kind::F16 => 1,
+        Kind::Q4_0 => 2,
+        Kind::Q4_1 => 3,
+        Kind::Q5_0 => 6,
+        Kind::Q5_1 => 7,
+        Kind::Q8_0 => 8,
+        Kind::Q3K => 11,
+        Kind::Q4K => 12,
+        Kind::Q5K => 13,
+        Kind::Q6K => 14,
+        Kind::BF16 => 30,
+        Kind::MxFp4 => 39,
     }
 }
 
@@ -153,16 +164,16 @@ fn size(width: usize, height: usize) -> MTLSize {
 
 impl Metal {
     /// `Ok(None)` when this model or machine is better served by the CPU.
-    pub(super) fn for_model(g: &Gguf, head_dim: usize) -> Result<Option<Self>> {
+    pub(super) fn for_model(g: &Gguf, head_dim: usize, act: Gate) -> Result<Option<Self>> {
         let mats: Vec<_> = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.") && t.dims.len() > 1).collect();
         if mats.iter().any(|(_, t)| t.dims[0] % 32 != 0) || head_dim % 8 != 0 || head_dim > 128 {
             return Ok(None);
         }
-        Self::new(&mats.iter().map(|(_, t)| t.kind).collect::<Vec<_>>(), head_dim)
+        Self::new(&mats.iter().map(|(_, t)| t.kind).collect::<Vec<_>>(), head_dim, act)
     }
 
     /// `Ok(None)` when this machine's GPU lacks something the kernels need.
-    fn new(kinds: &[Kind], head_dim: usize) -> Result<Option<Self>> {
+    fn new(kinds: &[Kind], head_dim: usize, act: Gate) -> Result<Option<Self>> {
         let Some(device) = MTLCreateSystemDefaultDevice() else { return Ok(None) };
         // Apple7 (M1) introduced everything the kernels need.
         if !device.supportsFamily(MTLGPUFamily::Apple7) || !device.hasUnifiedMemory() {
@@ -187,18 +198,17 @@ impl Metal {
         let mut mul_mm: Vec<(Kind, Pipeline)> = vec![];
         for &k in kinds {
             if mul_mm.iter().all(|(have, _)| *have != k) {
-                let Some(t) = ggml_type(k) else { return Ok(None) };
-                mul_mm.push((k, pipeline("mul_mm", t)?));
+                mul_mm.push((k, pipeline("mul_mm", ggml_type(k))?));
             }
         }
-        let (swiglu, attention) = (pipeline("swiglu", 0)?, pipeline("attention", 0)?);
+        let (glu, attention) = (pipeline("glu", act as i32)?, pipeline("attention", 0)?);
         // The kernels assume 4 simdgroups of 32 threads.
         let fits = |p: &Pipeline| p.threadExecutionWidth() == 32 && p.maxTotalThreadsPerThreadgroup() >= 128;
         if !mul_mm.iter().map(|p| &p.1).chain([&attention]).all(fits) {
             return Ok(None);
         }
         let queue = device.newCommandQueue().context("no Metal queue")?;
-        Ok(Some(Self { device, queue, mul_mm, swiglu, attention }))
+        Ok(Some(Self { device, queue, mul_mm, glu, attention }))
     }
 
     /// The buffer aliases `b`, which must outlive it and any GPU work that uses it.
@@ -262,13 +272,15 @@ impl Metal {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attention(&self, e: &Encoder, s: Shape, (pos, n): (usize, usize), q: &Buffer, kv: [&Buffer; 2], kv_at: usize, out: &Buffer) {
+    fn attention(&self, e: &Encoder, s: Shape, (pos, n, window): (usize, usize, usize), sinks: &Option<Vec<f32>>, q: &Buffer, kv: [&Buffer; 2], kv_at: usize, out: &Buffer) {
         let a = AttentionArgs {
             heads: s.heads as u32,
             share: (s.heads / s.kv_heads) as u32,
             ctx: s.ctx as u32,
             pos: pos as u32,
             n: n as u32,
+            window: window.min(s.ctx) as u32,
+            sinks: sinks.is_some() as u32,
         };
         e.setComputePipelineState(&self.attention);
         unsafe {
@@ -276,6 +288,8 @@ impl Metal {
                 e.setBuffer_offset_atIndex(Some(b), at, i);
             }
             e.setBytes_length_atIndex(NonNull::from(&a).cast(), size_of_val(&a), 4);
+            let sinks = sinks.as_deref().unwrap_or(&[0.0]);
+            e.setBytes_length_atIndex(NonNull::from(&sinks[0]).cast(), size_of_val(sinks), 5);
             for (i, len) in [32 * s.head_dim * 2, 64 * 32 * 4, 4 * 64 * 4].into_iter().enumerate() {
                 e.setThreadgroupMemoryLength_atIndex(len, i);
             }
@@ -283,11 +297,19 @@ impl Metal {
         e.dispatchThreadgroups_threadsPerThreadgroup(size(n.div_ceil(64), s.heads), size(128, 1));
     }
 
-    fn swiglu(&self, e: &Encoder, g: (&Buffer, usize), u: (&Buffer, usize), len: usize) {
-        e.setComputePipelineState(&self.swiglu);
+    /// `bias`: buffers for both, the position in them, and how many values each token has.
+    fn glu(&self, e: &Encoder, g: (&Buffer, usize), u: (&Buffer, usize), len: usize, bias: Option<(&[Buffer; 2], usize, usize)>) {
+        e.setComputePipelineState(&self.glu);
         unsafe {
             e.setBuffer_offset_atIndex(Some(g.0), g.1 * 4, 0);
             e.setBuffer_offset_atIndex(Some(u.0), u.1 * 4, 1);
+            let width = bias.map_or(0, |b| b.2 as u32);
+            for i in 0..2 {
+                // Must be bound even when unused.
+                let (b, at) = bias.map_or((g.0, 0), |(b, at, _)| (&b[i], at));
+                e.setBuffer_offset_atIndex(Some(b), at * 4, 2 + i);
+            }
+            e.setBytes_length_atIndex(NonNull::from(&width).cast(), 4, 4);
         }
         e.dispatchThreads_threadsPerThreadgroup(size(len, 1), size(256, 1));
     }
@@ -340,7 +362,11 @@ impl Gpu {
                 o: w(&l.o)?,
                 ffn: match &l.ffn {
                     Ffn::Dense { gate, up, down } => vec![w(gate)?, w(up)?, w(down)?],
-                    Ffn::Moe { router } => vec![w(router)?],
+                    Ffn::Moe { router, .. } => vec![w(router)?],
+                },
+                bias: match &l.ffn {
+                    Ffn::Moe { bias: Some(b), .. } => Some([metal.wrap(&b[0])?, metal.wrap(&b[1])?]),
+                    _ => None,
                 },
             });
         }
@@ -412,17 +438,23 @@ impl Model {
         finish(&c)?;
 
         let (q, k) = (&mut w.q.mem.as_f32_mut()[..n * qdim], &mut w.k.mem.as_f32_mut()[..n * kv_dim]);
-        position(&mut self.pool, s, layer, &self.rope_freq, q, k, pos);
-        store_kv(&mut self.pool, s, l, &mut self.kv[session].mem, k, &w.v.mem.as_f32()[..n * kv_dim], pos);
+        let v = &mut w.v.mem.as_f32_mut()[..n * kv_dim];
+        let window = s.arch.window(l);
+        position(&mut self.pool, s, layer, &self.rope[(window != usize::MAX) as usize], q, k, pos);
+        add_bias(&mut self.pool, v, &layer.bias[2]);
+        store_kv(&mut self.pool, s, l, &mut self.kv[session].mem, k, v, pos);
 
         let (c, e) = m.begin()?;
         let base = l * s.ctx * kv_dim * 2;
-        m.attention(&e, s, (pos, n), &w.q.gpu, [&g.kv[session][0], &g.kv[session][1]], base, &w.att.gpu);
+        m.attention(&e, s, (pos, n, window), &layer.sinks, &w.q.gpu, [&g.kv[session][0], &g.kv[session][1]], base, &w.att.gpu);
         barrier(&e);
         mul(&e, &bufs.o, &layer.o, &w.att.gpu, &w.y.gpu);
         commit(&c, &e);
         finish(&c)?;
-        add(&mut self.pool, x, w.y.mem.as_f32(), d);
+        let y = &mut w.y.mem.as_f32_mut()[..n * d];
+        add_bias(&mut self.pool, y, &layer.bias[3]);
+        finish_part(&mut self.pool, s, &layer.attn_after, y);
+        add(&mut self.pool, x, y, d);
 
         norm_into(&mut self.pool, x, &layer.ffn_norm, s.eps, w.h.mem.as_f32_mut());
         let (c, e) = m.begin()?;
@@ -431,18 +463,21 @@ impl Model {
                 mul(&e, &bufs.ffn[0], gate, &w.h.gpu, &w.gate.gpu);
                 mul(&e, &bufs.ffn[1], up, &w.h.gpu, &w.up.gpu);
                 barrier(&e);
-                m.swiglu(&e, (&w.gate.gpu, 0), (&w.up.gpu, 0), n * gate.out);
+                m.glu(&e, (&w.gate.gpu, 0), (&w.up.gpu, 0), n * gate.out, None);
                 barrier(&e);
                 mul(&e, &bufs.ffn[2], down, &w.gate.gpu, &w.y.gpu);
                 commit(&c, &e);
                 finish(&c)?;
-                add(&mut self.pool, x, w.y.mem.as_f32(), d);
+                let y = &mut w.y.mem.as_f32_mut()[..n * d];
+                finish_part(&mut self.pool, s, &layer.ffn_after, y);
+                add(&mut self.pool, x, y, d);
                 Ok(())
             }
-            Ffn::Moe { router } => {
+            Ffn::Moe { router, router_bias, .. } => {
                 mul(&e, &bufs.ffn[0], router, &w.h.gpu, &w.router.gpu);
                 commit(&c, &e);
                 finish(&c)?;
+                add_bias(&mut self.pool, &mut w.router.mem.as_f32_mut()[..n * s.experts], router_bias);
                 self.gpu_experts(g, w, l, x, n, ahead)
             }
         }
@@ -450,7 +485,7 @@ impl Model {
 
     fn gpu_experts(&mut self, g: &Gpu, w: &mut Work, l: usize, x: &mut [f32], n: usize, ahead: bool) -> Result<()> {
         let Shape { experts, experts_used: used, .. } = self.s;
-        let uses = route(&w.router.mem.as_f32()[..n * experts], experts, used);
+        let uses = route(&w.router.mem.as_f32()[..n * experts], experts, used, self.s.arch);
         // Which tokens each expert works on, expert after expert.
         let ids = w.ids.mem.as_u32_mut();
         uses.iter().flatten().zip(ids).for_each(|(u, id)| *id = u.0 as u32);
@@ -484,7 +519,7 @@ impl Model {
     /// Run experts that are loaded or loading and add their results to `x`. The order is fixed,
     /// so that rounding, and with it the output, does not depend on when reads complete.
     fn run_jobs(&mut self, g: &Gpu, w: &Work, l: usize, mut jobs: &[Job], x: &mut [f32]) -> Result<()> {
-        let d = self.s.dim;
+        let (d, experts, fmt) = (self.s.dim, self.s.experts, self.formats[l]);
         while !jobs.is_empty() {
             let mut rows = 0;
             let fit = jobs.iter().take_while(|j| {
@@ -494,26 +529,34 @@ impl Model {
             let (now, later) = jobs.split_at(fit.count());
             jobs = later;
             let mut running = vec![];
-            let sent = self.send_jobs(g, w, self.formats[l], now, &mut running);
+            let sent = self.send_jobs(g, w, fmt, &g.layers[l].bias, now, &mut running);
             // Even after an error, the GPU must be idle before any expert can be evicted.
             let ran: Vec<Result<()>> = running.iter().map(finish).collect();
             sent?;
             ran.into_iter().collect::<Result<()>>()?;
 
             const COLS: usize = 128;
+            let Ffn::Moe { bias, .. } = &self.layers[l].ffn else { unreachable!() };
             let (res, xo) = (w.out.mem.as_f32(), Out::new(&mut *x));
             self.pool.run(d.div_ceil(COLS), |c| {
                 let (from, len) = (c * COLS, COLS.min(d - c * COLS));
-                for (&(t, _, weight), r) in now.iter().flat_map(|j| j.uses).zip(res.chunks_exact(d)) {
-                    let x = unsafe { xo.range(t * d + from, len) };
-                    x.iter_mut().zip(&r[from..from + len]).for_each(|(x, r)| *x += weight * r);
+                let mut res = res.chunks_exact(d);
+                for j in now {
+                    let bias = expert_bias(bias, fmt, d, j.id % experts)[2];
+                    for (&(t, _, weight), r) in j.uses.iter().zip(&mut res) {
+                        let x = unsafe { xo.range(t * d + from, len) };
+                        x.iter_mut().zip(&r[from..from + len]).for_each(|(x, r)| *x += weight * r);
+                        if !bias.is_empty() {
+                            x.iter_mut().zip(&bias[from..from + len]).for_each(|(x, b)| *x += weight * b);
+                        }
+                    }
                 }
             });
         }
         Ok(())
     }
 
-    fn send_jobs(&mut self, g: &Gpu, w: &Work, f: ExpertFormat, jobs: &[Job], running: &mut Vec<Commands>) -> Result<()> {
+    fn send_jobs(&mut self, g: &Gpu, w: &Work, f: ExpertFormat, bias: &Option<[Buffer; 2]>, jobs: &[Job], running: &mut Vec<Commands>) -> Result<()> {
         // Small command buffers cost more than they gain.
         const TOGETHER: usize = 16;
         let (d, hid, m) = (self.s.dim, f.hidden, &g.m);
@@ -534,8 +577,9 @@ impl Model {
                 m.mul_mm(&e, f.up, (d, hid, *n), (b, p[1]), (&w.h.gpu, 0), ids, (&w.up.gpu, at * hid));
             }
             barrier(&e);
-            for (.., at, n) in &work {
-                m.swiglu(&e, (&w.gate.gpu, at * hid), (&w.up.gpu, at * hid), n * hid);
+            for ((.., at, n), j) in work.iter().zip(jobs) {
+                let bias = bias.as_ref().map(|b| (b, j.id % self.s.experts * hid, hid));
+                m.glu(&e, (&w.gate.gpu, at * hid), (&w.up.gpu, at * hid), n * hid, bias);
             }
             barrier(&e);
             for (b, p, _, at, n) in &work {
@@ -561,8 +605,10 @@ mod tests {
 
     #[test]
     fn matrix_products_match_the_cpu_decoder() {
-        let kinds = [Kind::F32, Kind::Q3K, Kind::Q4K, Kind::Q5K, Kind::Q6K];
-        let Some(m) = Metal::new(&kinds, 8).unwrap() else { return };
+        let small = [Kind::Q4_0, Kind::Q4_1, Kind::Q5_0, Kind::Q5_1, Kind::Q8_0, Kind::MxFp4, Kind::F16, Kind::BF16];
+        let kinds: Vec<Kind> =
+            [Kind::F32, Kind::Q3K, Kind::Q4K, Kind::Q5K, Kind::Q6K].into_iter().chain(small).collect();
+        let Some(m) = Metal::new(&kinds, 8, Gate::Silu).unwrap() else { return };
         // Partial tiles in both directions.
         let (inp, out, n) = (512usize, 70usize, 37usize);
         let mut seed = 7u32;
@@ -570,12 +616,22 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             seed >> 8
         };
-        for kind in kinds {
+        for &kind in &kinds {
             let rb = kind.row_bytes(inp);
             let mut w = AlignedBuf::new(rb * out).unwrap();
             let bytes = unsafe { std::slice::from_raw_parts_mut(w.as_ptr(), rb * out) };
             if kind == Kind::F32 {
                 w.as_f32_mut()[..inp * out].fill_with(|| rnd() as f32 / (1 << 24) as f32 - 0.5);
+            } else if kind.is_float() {
+                for b in bytes.chunks_exact_mut(2) {
+                    let v = rnd() as f32 / (1 << 24) as f32 - 0.5;
+                    let half = f16::from_f32(v).to_le_bytes();
+                    let whole = v.to_le_bytes();
+                    b.copy_from_slice(if kind == Kind::F16 { &half } else { &whole[2..] });
+                }
+            } else if kind == Kind::MxFp4 {
+                bytes.fill_with(|| rnd() as u8);
+                bytes.chunks_exact_mut(17).for_each(|b| b[0] = 120 + b[0] % 8);
             } else {
                 bytes.fill_with(|| rnd() as u8);
                 // Give the half-precision scales sane values.
@@ -583,7 +639,9 @@ mod tests {
                     Kind::Q3K => (110, &[108]),
                     Kind::Q4K => (144, &[0, 2]),
                     Kind::Q5K => (176, &[0, 2]),
-                    _ => (210, &[208]),
+                    Kind::Q6K => (210, &[208]),
+                    Kind::Q4_1 | Kind::Q5_1 => (kind.row_bytes(32), &[0, 2]),
+                    _ => (kind.row_bytes(32), &[0]),
                 };
                 for b in bytes.chunks_exact_mut(size) {
                     for &a in at {
@@ -626,8 +684,9 @@ mod tests {
     #[ignore]
     fn attention_speed() {
         let (heads, kv_heads, head_dim, n) = (32, 4, 128, 3680);
-        let Some(m) = Metal::new(&[Kind::F32], head_dim).unwrap() else { return };
-        let s = Shape { dim: 2048, heads, kv_heads, head_dim, ctx: 4096, eps: 0.0, experts: 0, experts_used: 0 };
+        let Some(m) = Metal::new(&[Kind::F32], head_dim, Gate::Silu).unwrap() else { return };
+        let arch = Arch::read(&Gguf::empty(), "qwen3", 2048, head_dim).unwrap();
+        let s = Shape { dim: 2048, heads, kv_heads, head_dim, ctx: 4096, eps: 0.0, experts: 0, experts_used: 0, arch };
         let (mut q, o) = (m.shared(n * heads * head_dim).unwrap(), m.shared(n * heads * head_dim).unwrap());
         let mut kv = m.shared(kv_heads * s.ctx * head_dim).unwrap();
         let mut seed = 1u32;
@@ -638,7 +697,7 @@ mod tests {
         kv.mem.as_u16_mut().iter_mut().zip(q.mem.as_f32()).for_each(|(k, q)| *k = f16::from_f32(*q).to_bits());
         for _ in 0..4 {
             let (c, e) = m.begin().unwrap();
-            m.attention(&e, s, (0, n), &q.gpu, [&kv.gpu, &kv.gpu], 0, &o.gpu);
+            m.attention(&e, s, (0, n, usize::MAX), &None, &q.gpu, [&kv.gpu, &kv.gpu], 0, &o.gpu);
             commit(&c, &e);
             finish(&c).unwrap();
             let t = c.GPUEndTime() - c.GPUStartTime();

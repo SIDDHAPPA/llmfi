@@ -14,11 +14,12 @@ use anyhow::{ensure, Result};
 use clap::{Args, Parser, Subcommand};
 use engine::{Engine, Job, Params, Update};
 use model::{Model, Options};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokenizer::{Message, Tokenizer};
+use tokenizer::{Format, Tokenizer};
+use tools::Piece;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -110,6 +111,7 @@ fn load(a: &ModelArgs, sessions: usize) -> Result<Engine> {
     ensure!(a.half_life > 0.0, "--half-life must be positive");
     ensure!((0.0..=1.0).contains(&a.fast), "--fast takes a weight between 0 and 1");
     let mut g = gguf::Gguf::open(&a.model)?;
+    model::check(&g)?;
     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
     g.meta.retain(|k, _| !k.starts_with("tokenizer."));
     let opt = Options {
@@ -148,12 +150,32 @@ fn main() -> Result<()> {
         }
         Cmd::Run { m, prompt, n, temperature, seed, raw } => {
             let mut e = load(&m, 1)?;
-            let mut ids = vec![];
-            if raw {
-                e.tok.encode_with_special(&prompt, &mut ids);
+            let ids = if raw {
+                e.tok.prompt(&prompt)
             } else {
-                ids = e.tok.chat(&[Message { role: "user".into(), content: prompt, calls: vec![] }], &[]);
-            }
+                e.tok.chat(&[serde_json::json!({"role": "user", "content": prompt})], &[], Default::default())?
+            };
+            let mut parser = (!raw && e.tok.format == Format::Harmony).then(|| tools::Parser::new(Format::Harmony, ""));
+            // Thoughts go to stderr, apart from the answer, and dimmed if someone is watching.
+            let (dim, normal) = if std::io::stderr().is_terminal() { ("\x1b[2m", "\x1b[0m") } else { ("", "") };
+            let mut thinking = false;
+            let mut show = |p: Vec<Piece>| {
+                for p in p {
+                    if thinking && !matches!(p, Piece::Thought(_)) {
+                        eprint!("\n\n");
+                        thinking = false;
+                    }
+                    match p {
+                        Piece::Text(s) => print!("{s}"),
+                        Piece::Thought(s) => {
+                            eprint!("{dim}{s}{normal}");
+                            thinking = true;
+                        }
+                        Piece::Call { name, arguments } => print!("{name}({arguments})"),
+                    }
+                }
+                std::io::stdout().flush()
+            };
             let p = Params {
                 max_tokens: n, temperature, top_p: 0.8, top_k: 20,
                 presence_penalty: 0.0, frequency_penalty: 0.0, seed, stop: vec![],
@@ -164,11 +186,14 @@ fn main() -> Result<()> {
                 e.step();
                 while let Ok(u) = rx.try_recv() {
                     match u {
-                        Update::Text(s) => {
-                            print!("{s}");
-                            std::io::stdout().flush()?;
+                        Update::Text(s) => show(match &mut parser {
+                            Some(p) => p.push(&s),
+                            None => vec![Piece::Text(s)],
+                        })?,
+                        Update::Done(_, t) => {
+                            show(parser.as_mut().map(|p| p.finish()).unwrap_or_default())?;
+                            break 'done t;
                         }
-                        Update::Done(_, t) => break 'done t,
                         Update::Failed(m) => anyhow::bail!(m),
                     }
                 }
@@ -185,12 +210,14 @@ fn main() -> Result<()> {
         Cmd::Inspect { m, prompts, chat } => {
             let mut e = load(&m, 1)?;
             for p in prompts {
-                let mut ids = vec![];
-                if chat {
-                    ids = server::inspect_chat(&e.tok, &p)?;
-                } else {
-                    e.tok.encode_with_special(&p, &mut ids);
-                }
+                let ids = match server::inspect_chat(&e.tok, &p) {
+                    _ if !chat => e.tok.prompt(&p),
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        println!("{}", serde_json::json!({"error": e.to_string()}));
+                        continue;
+                    }
+                };
                 let l = e.logits(&ids)?;
                 let max = l.iter().copied().fold(f32::MIN, f32::max);
                 let norm = max + l.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
@@ -203,8 +230,7 @@ fn main() -> Result<()> {
         }
         Cmd::Score { m, file } => {
             let mut e = load(&m, 1)?;
-            let mut ids = vec![];
-            e.tok.encode_with_special(&std::fs::read_to_string(file)?, &mut ids);
+            let mut ids = e.tok.prompt(&std::fs::read_to_string(file)?);
             ids.truncate(e.model.ctx());
             const START: usize = 32;
             ensure!(ids.len() > START, "the text is too short");

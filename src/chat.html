@@ -166,6 +166,7 @@ async function answer(row, note, signal) {
         const j = JSON.parse(d);
         if (j.error) throw Error(j.error.message);
         const c = j.choices[0];
+        if (c?.delta?.reasoning_content && !text) note.textContent = "Thinking…";
         if (c?.delta?.content) { start ||= performance.now(); text += c.delta.content; note.textContent = "" }
         if (c?.finish_reason) finish = c.finish_reason;
         if (j.usage) {

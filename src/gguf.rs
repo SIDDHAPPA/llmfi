@@ -14,7 +14,7 @@ pub enum Value {
     U(u64),
     I(i64),
     F(f64),
-    Bool,
+    Bool(bool),
     Str(Vec<u8>),
     Arr(Vec<Value>),
 }
@@ -75,10 +75,7 @@ impl<R: Read> Rd<R> {
             4 => Value::U(self.u32()? as u64),
             5 => Value::I(self.u32()? as i32 as i64),
             6 => Value::F(f32::from_le_bytes(self.take()?) as f64),
-            7 => {
-                self.take::<1>()?;
-                Value::Bool
-            }
+            7 => Value::Bool(self.take::<1>()?[0] != 0),
             8 => Value::Str(self.string()?),
             9 => {
                 ensure!(depth < 4, "corrupt GGUF: arrays nested too deeply");
@@ -155,6 +152,10 @@ impl Gguf {
         Ok(Self { meta, tensors, file })
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn empty() -> Self {
+        Self { meta: HashMap::new(), tensors: HashMap::new(), file: File::open("/dev/null").unwrap() }
+    }
     pub fn int(&self, key: &str) -> Result<usize> {
         match self.meta.get(key) {
             Some(Value::U(v)) => Ok(*v as usize),
